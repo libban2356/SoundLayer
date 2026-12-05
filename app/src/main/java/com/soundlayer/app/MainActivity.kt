@@ -3,6 +3,7 @@ package com.soundlayer.app
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -30,15 +31,34 @@ class MainActivity : ComponentActivity() {
         )
         volumeControlStream = AudioManager.STREAM_MUSIC
         setContent {
-            val state by mixer.state.collectAsStateWithLifecycle()
-            MixerScreen(
-                state = state,
-                onAdd = ::openAudioPicker,
-                onPlayPause = { if (state.wantsPlayback) mixer.pause() else mixer.play() },
-                onVolumeChange = mixer::setVolume,
-                onRemove = mixer::removeTrack,
-            )
+            val playback by mixer.service.collectAsStateWithLifecycle()
+            playback?.let { service ->
+                val engine = service.engine
+                val state by engine.state.collectAsStateWithLifecycle()
+                MixerScreen(
+                    state = state,
+                    networkContent = {
+                        NetworkAudioCard(
+                            sources = service.sources,
+                            network = engine.network,
+                            onOpenLink = ::openPlatformLink,
+                            onPlay = engine::playNetwork,
+                            onSeek = service::seekNetwork,
+                            modifier = it,
+                        )
+                    },
+                    onAdd = ::openAudioPicker,
+                    onPlayPause = { if (state.wantsPlayback) engine.pause() else engine.play() },
+                    onVolumeChange = engine::setVolume,
+                    onRemove = engine::removeTrack,
+                )
+            }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        mixer.setForeground(true)
     }
 
     override fun onPostResume() {
@@ -47,8 +67,16 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) mixer.pause()
+        if (!isChangingConfigurations) mixer.setForeground(false)
         super.onStop()
+    }
+
+    private fun openPlatformLink(uri: Uri) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.network_no_link_handler, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun openAudioPicker() {

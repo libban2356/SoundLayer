@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "SoundLayer"
-include(":app")
+include(":app", ":source-resolver")

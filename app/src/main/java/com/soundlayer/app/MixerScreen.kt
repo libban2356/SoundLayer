@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -63,6 +64,7 @@ private val MixerColors = darkColorScheme(
 @Composable
 fun MixerScreen(
     state: MixerState,
+    networkContent: @Composable (Modifier) -> Unit,
     onAdd: () -> Unit,
     onPlayPause: () -> Unit,
     onVolumeChange: (Long, Float) -> Unit,
@@ -73,32 +75,29 @@ fun MixerScreen(
             Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
                 Column(
                     modifier = Modifier.widthIn(max = 640.dp).fillMaxSize()
-                        .padding(horizontal = 20.dp),
+                        .imePadding().padding(horizontal = 20.dp),
                 ) {
                     MixerHeader()
-                    if (state.tracks.isEmpty()) {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().weight(1f),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                stringResource(R.string.empty_mixer),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxWidth().weight(1f),
-                            contentPadding = PaddingValues(vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            items(state.tracks, key = { it.id }) { track ->
-                                TrackCard(
-                                    track,
-                                    onVolumeChange = { onVolumeChange(track.id, it) },
-                                    onRemove = { onRemove(track.id) },
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        item(key = "network") { networkContent(Modifier.fillMaxWidth()) }
+                        if (state.tracks.isEmpty()) {
+                            item {
+                                Text(
+                                    stringResource(R.string.empty_mixer),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                        }
+                        items(state.tracks, key = { it.id }) { track ->
+                            TrackCard(
+                                track,
+                                onVolumeChange = { onVolumeChange(track.id, it) },
+                                onRemove = { onRemove(track.id) },
+                            )
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -230,7 +229,7 @@ private fun TrackCard(
 }
 
 @Composable
-private fun ErrorText(text: String, modifier: Modifier = Modifier) {
+internal fun ErrorText(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
         modifier.semantics { liveRegion = LiveRegionMode.Polite },

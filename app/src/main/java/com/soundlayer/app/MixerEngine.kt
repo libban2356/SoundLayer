@@ -53,6 +53,10 @@ class MixerEngine(private val context: Context) {
     val state = mutableState.asStateFlow()
     private var nextId = 0L
     private var focusRequest: AudioFocusRequest? = null
+    private var foreground = true
+    val network = NetworkAudioPlayer(
+        context, attributes, ::networkStopped, ::pauseAll,
+    )
 
     fun addTrack(name: String, source: TrackSource) {
         val track = TrackState(nextId++, name, source, volume = 0.25f)
@@ -90,7 +94,7 @@ class MixerEngine(private val context: Context) {
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
-                    pause()
+                    pauseAll()
                 }
             }
         })
@@ -120,6 +124,24 @@ class MixerEngine(private val context: Context) {
 
     fun play() {
         if (players.isEmpty() || state.value.wantsPlayback) return
+        if (!requestFocus()) return
+        mutableState.value = state.value.copy(wantsPlayback = true, message = null)
+        players.values.forEach { it.play() }
+    }
+
+    fun playNetwork() {
+        val source = network.state.value
+        if (!source.hasStream || source.preparing || source.error != null || !requestFocus()) return
+        network.play()
+    }
+
+    fun setForeground(visible: Boolean) {
+        foreground = visible
+        if (!visible && !network.state.value.wantsPlayback) pause()
+    }
+
+    private fun requestFocus(): Boolean {
+        if (focusRequest != null) return true
         lateinit var request: AudioFocusRequest
         request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
@@ -130,28 +152,43 @@ class MixerEngine(private val context: Context) {
             )
             .setWillPauseWhenDucked(true)
             .setOnAudioFocusChangeListener({ change ->
-                if (focusRequest === request && change < 0) pause()
+                if (focusRequest === request && change < 0) pauseAll()
             }, mainHandler)
             .build()
         if (audioManager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             mutableState.value = state.value.copy(message = R.string.focus_unavailable)
-            return
+            return false
         }
         focusRequest = request
-        mutableState.value = state.value.copy(wantsPlayback = true, message = null)
-        players.values.forEach { it.play() }
+        mutableState.value = state.value.copy(message = null)
+        return true
     }
 
     fun pause() {
         mutableState.value = state.value.copy(wantsPlayback = false)
         players.values.forEach { it.pause() }
+        abandonFocusIfIdle()
+    }
+
+    fun pauseAll() {
+        network.pause()
+        pause()
+    }
+
+    private fun networkStopped() {
+        if (!foreground) pause() else abandonFocusIfIdle()
+    }
+
+    private fun abandonFocusIfIdle() {
+        if (state.value.wantsPlayback || network.state.value.wantsPlayback) return
         val request = focusRequest
         focusRequest = null
         if (request != null) audioManager.abandonAudioFocusRequest(request)
     }
 
     fun release() {
-        pause()
+        pauseAll()
+        network.release()
         players.keys.toList().forEach(::detachPlayer)
     }
 

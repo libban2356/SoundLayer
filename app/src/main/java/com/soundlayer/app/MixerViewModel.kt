@@ -1,37 +1,51 @@
 package com.soundlayer.app
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.net.Uri
+import android.os.IBinder
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MixerViewModel(application: Application) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
-    private val engine = MixerEngine(application)
-    val state = engine.state
+    private val mutableService = MutableStateFlow<MixerPlaybackService?>(null)
+    val service = mutableService.asStateFlow()
+    private var foreground = false
     private var resumeAfterPicker = false
     private var pickerResultPending = false
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            val service = (binder as MixerPlaybackService.LocalBinder).service
+            service.engine.setForeground(foreground)
+            mutableService.value = service
+        }
 
-    init {
-        engine.addTrack(application.getString(R.string.rain), TrackSource.Sample(R.raw.rain))
-        engine.addTrack(application.getString(R.string.brown_noise), TrackSource.Sample(R.raw.brown_noise))
+        override fun onServiceDisconnected(name: ComponentName) {
+            mutableService.value = null
+        }
+    }
+    private val bound = application.bindService(
+        Intent(application, MixerPlaybackService::class.java), connection, Context.BIND_AUTO_CREATE,
+    )
+
+    fun setForeground(visible: Boolean) {
+        foreground = visible
+        service.value?.engine?.setForeground(visible)
     }
 
-    fun play() = engine.play()
-
-    fun pause() = engine.pause()
-
-    fun setVolume(id: Long, volume: Float) = engine.setVolume(id, volume)
-
-    fun removeTrack(id: Long) = engine.removeTrack(id)
-
     fun openingPicker() {
-        resumeAfterPicker = state.value.wantsPlayback
+        val engine = service.value?.engine ?: return
+        resumeAfterPicker = engine.state.value.wantsPlayback
         pickerResultPending = false
         engine.pause()
     }
@@ -46,7 +60,9 @@ class MixerViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val name = withContext(Dispatchers.IO) { displayName(uri) }
-            engine.addTrack(name ?: getApplication<Application>().getString(R.string.local_audio), TrackSource.Document(uri))
+            service.value?.engine?.addTrack(
+                name ?: getApplication<Application>().getString(R.string.local_audio), TrackSource.Document(uri),
+            )
         }
     }
 
@@ -55,7 +71,7 @@ class MixerViewModel(application: Application) : AndroidViewModel(application) {
         pickerResultPending = false
         val shouldResume = resumeAfterPicker
         resumeAfterPicker = false
-        if (shouldResume) engine.play()
+        if (shouldResume) service.value?.engine?.play()
     }
 
     private fun displayName(uri: Uri): String? {
@@ -71,5 +87,7 @@ class MixerViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    override fun onCleared() = engine.release()
+    override fun onCleared() {
+        if (bound) getApplication<Application>().unbindService(connection)
+    }
 }
