@@ -68,10 +68,16 @@ internal fun DownloadsPage(
     engine: MixerEngine?,
     manager: AudioDownloadManager,
     openMenu: () -> Unit,
+    exportAudio: (DownloadedAudio) -> Unit,
     openTasks: () -> Unit,
 ) {
     var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
-    LibraryPage(R.string.downloads, openMenu) {
+    var showDownload by rememberSaveable { mutableStateOf(false) }
+    LibraryPage(R.string.downloads, openMenu, action = {
+        IconButton(onClick = { showDownload = true }) {
+            Icon(painterResource(R.drawable.ic_download), stringResource(R.string.download_audio))
+        }
+    }) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.downloaded), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
@@ -88,14 +94,22 @@ internal fun DownloadsPage(
             items(state.downloads, key = { it.source.key }) { audio ->
                 SourceLibraryCard(
                     source = audio.source, icon = R.drawable.ic_library_audio, manager = manager,
-                    add = engine?.let { mixer -> { addOffline(mixer, manager, audio) } },
+                    add = engine?.takeIf { audio.available }?.let { mixer -> { addOffline(mixer, manager, audio) } },
                     details = {
                         val duration = if (audio.source.durationMs > 0) {
                             timestamp(audio.source.durationMs)
                         } else stringResource(R.string.download_no_duration)
                         Detail(stringResource(R.string.download_details, duration, storageSize(audio.bytes)))
+                        if (!audio.available) ErrorText(stringResource(R.string.download_missing))
+                        else if (audio.adaptive) Detail(stringResource(R.string.download_in_app_only))
                     },
                     menuItems = { close ->
+                        DropdownMenuItem(text = { Text(stringResource(R.string.download_export)) },
+                            enabled = audio.available, onClick = { close(); exportAudio(audio) })
+                        if (!audio.available) {
+                            DropdownMenuItem(text = { Text(stringResource(R.string.download_retry)) },
+                                onClick = { close(); manager.enqueue(audio.source) })
+                        }
                         DropdownMenuItem(text = { Text(stringResource(R.string.download_delete)) },
                             onClick = { close(); pendingDelete = audio.source.key })
                     },
@@ -116,6 +130,7 @@ internal fun DownloadsPage(
             }
         }
     }
+    if (showDownload) DirectDownloadDialog(manager) { showDownload = false }
     state.downloads.firstOrNull { it.source.key == pendingDelete }?.let { audio ->
         ConfirmLibraryAction(
             R.string.download_delete, stringResource(R.string.download_delete_confirm, audio.source.name),
@@ -364,7 +379,7 @@ internal fun DownloadPicker(
             if (downloads.isEmpty()) Text(stringResource(R.string.download_empty))
             else LazyColumn(Modifier.heightIn(max = 360.dp)) {
                 items(downloads, key = { it.source.key }) { audio ->
-                    TextButton(onClick = { if (addOffline(engine, manager, audio)) dismiss() },
+                    TextButton(onClick = { if (addOffline(engine, manager, audio)) dismiss() }, enabled = audio.available,
                         modifier = Modifier.fillMaxWidth()) {
                         Text(audio.source.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }

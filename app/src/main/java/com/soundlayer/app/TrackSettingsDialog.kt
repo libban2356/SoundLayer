@@ -104,6 +104,39 @@ internal fun AddNetworkDialog(onDismiss: () -> Unit, onAdd: (String) -> Unit) {
 }
 
 @Composable
+internal fun DirectDownloadDialog(manager: AudioDownloadManager, onDismiss: () -> Unit) {
+    var link by rememberSaveable { mutableStateOf("") }
+    var error by rememberSaveable { mutableStateOf<Int?>(null) }
+    var resolving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val fallbackName = stringResource(R.string.download_audio)
+    SourceDialog(R.string.download_audio, R.drawable.ic_download, R.string.downloads, onDismiss,
+        saving = resolving, confirmEnabled = link.isNotBlank(),
+        onConfirm = {
+            resolving = true
+            scope.launch {
+                try {
+                    val result = manager.resolveDownload(link)
+                    val stream = result.stream
+                    if (stream == null) {
+                        error = result.error ?: R.string.network_invalid_link
+                    } else {
+                        manager.enqueue(LibrarySource(stream.cacheKey, link.trim(),
+                            stream.source.title ?: stream.original.lastPathSegment ?: fallbackName, stream.source.artist,
+                            sourceId = stream.link?.takeUnless { it.shortLink }?.sourceId))
+                        onDismiss()
+                    }
+                } finally {
+                    resolving = false
+                }
+            }
+        },
+    ) {
+        UrlField(link, { link = it; error = null }, enabled = !resolving, error = error)
+    }
+}
+
+@Composable
 private fun UrlField(link: String, onChange: (String) -> Unit, enabled: Boolean = true, error: Int?) {
     OutlinedTextField(link, onChange, Modifier.fillMaxWidth(),
         label = { Text(stringResource(R.string.source_link)) },
@@ -121,6 +154,7 @@ private fun SourceDialog(
     onConfirm: () -> Unit,
     type: Int? = null,
     saving: Boolean = false,
+    confirmEnabled: Boolean = true,
     fields: @Composable () -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(decorFitsSystemWindows = false)) {
@@ -144,7 +178,7 @@ private fun SourceDialog(
                     val focus = LocalFocusManager.current
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                         TextButton(onClick = onDismiss) { Text(stringResource(R.string.settings_cancel)) }
-                        Button(enabled = !saving, onClick = { focus.clearFocus(); onConfirm() }) {
+                        Button(enabled = !saving && confirmEnabled, onClick = { focus.clearFocus(); onConfirm() }) {
                             Text(stringResource(confirm))
                         }
                     }

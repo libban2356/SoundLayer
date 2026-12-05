@@ -1,5 +1,9 @@
 package com.soundlayer.app
 
+import android.content.ActivityNotFoundException
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -62,8 +67,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.NumberFormat
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -110,6 +117,8 @@ internal fun SettingsLink(label: String, enabled: Boolean = true, onClick: () ->
 internal fun CacheSettingsPage(
     cache: AudioCacheManager,
     downloadedBytes: Long,
+    storage: DownloadStorage,
+    manager: AudioDownloadManager,
     theme: AppTheme,
     onThemeChanged: (AppTheme) -> Unit,
     onBack: () -> Unit,
@@ -148,6 +157,7 @@ internal fun CacheSettingsPage(
             HorizontalDivider()
             Text(stringResource(R.string.download_storage_summary, storageSize(downloadedBytes)))
             Text(stringResource(R.string.download_cache_excluded), style = MaterialTheme.typography.bodySmall)
+            DownloadDirectorySetting(storage, manager)
             SettingsLink(
                 stringResource(R.string.cache_clear),
                 !state.busy && state.usage?.let { it.bytes > 0 || it.protected } == true,
@@ -187,6 +197,45 @@ internal fun CacheSettingsPage(
                 TextButton(onClick = { confirmClear = false }) { Text(stringResource(R.string.settings_cancel)) }
             },
         )
+    }
+}
+
+@Composable
+private fun DownloadDirectorySetting(storage: DownloadStorage, manager: AudioDownloadManager) {
+    val tree by storage.tree.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var changing by remember { mutableStateOf(false) }
+    val label by produceState(DEFAULT_DOWNLOAD_PATH, tree) {
+        value = withContext(Dispatchers.IO) { storage.folderLabel(tree) }
+    }
+    val setDirectory: (Uri?) -> Unit = { uri ->
+        changing = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { storage.setTree(uri) }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                manager.feedback(storageError(error))
+            } finally {
+                changing = false
+            }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) setDirectory(uri)
+    }
+    GroupTitle(R.string.download_directory)
+    Text(label)
+    Text(stringResource(R.string.download_directory_note), style = MaterialTheme.typography.bodySmall)
+    SettingsLink(stringResource(R.string.download_choose_directory), enabled = !changing) {
+        try {
+            picker.launch(tree?.let(Uri::parse))
+        } catch (_: ActivityNotFoundException) {
+            manager.feedback(R.string.picker_unavailable)
+        }
+    }
+    if (tree != null) {
+        SettingsLink(stringResource(R.string.download_reset_directory), enabled = !changing) { setDirectory(null) }
     }
 }
 

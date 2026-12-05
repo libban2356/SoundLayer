@@ -1,6 +1,12 @@
 package com.soundlayer.app
 
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -39,8 +45,11 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 private enum class Page { Home, Downloads, Tasks, History, Settings, Entries, About, Licenses }
@@ -65,6 +74,58 @@ internal fun SoundLayerNavigation(
     val audio by library.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
+    val permissionRequested by manager.permissionRequested.collectAsStateWithLifecycle()
+    var permissionLaunched by rememberSaveable { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        permissionLaunched = false
+        manager.permissionReturned(it)
+    }
+    LaunchedEffect(permissionRequested) {
+        if (permissionRequested && !permissionLaunched) {
+            permissionLaunched = true
+            permission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+    var exportKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val key = exportKey
+        exportKey = null
+        val uri = result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK }
+        if (uri != null && key != null) scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    library.export(library.state.value.downloads.firstOrNull { it.source.key == key }, uri)
+                }
+                manager.feedback(R.string.download_exported)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                manager.feedback(storageError(error))
+            }
+        }
+    }
+
+    fun exportAudio(audio: DownloadedAudio) {
+        if (exportKey != null) return
+        exportKey = audio.source.key
+        scope.launch {
+            try {
+                val format = withContext(Dispatchers.IO) { library.exportFormat(audio) }
+                exportPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = format.mime
+                    putExtra(Intent.EXTRA_TITLE, downloadFileName(audio.source.name, format))
+                })
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                exportKey = null
+                manager.feedback(when (error) {
+                    is ActivityNotFoundException -> R.string.picker_unavailable
+                    is DownloadTransferException -> error.problem.label
+                    else -> storageError(error)
+                })
+            }
+        }
+    }
     LaunchedEffect(manager, context) {
         manager.messages.collectLatest { snackbar.showSnackbar(context.getString(it)) }
     }
@@ -149,13 +210,13 @@ internal fun SoundLayerNavigation(
             screenState.SaveableStateProvider(page.name) {
                 when (page) {
                     Page.Home -> home(audio, ::openDrawer, ::openTask)
-                    Page.Downloads -> DownloadsPage(audio, engine, manager, ::openDrawer) {
+                    Page.Downloads -> DownloadsPage(audio, engine, manager, ::openDrawer, ::exportAudio) {
                         focusedTask = null
                         navigate(Page.Tasks)
                     }
                     Page.Tasks -> DownloadTasksPage(audio, manager, focusedTask, ::back)
                     Page.History -> HistoryPage(audio, cache, library, manager, engine, ::openDrawer, ::openTask)
-                    Page.Settings -> CacheSettingsPage(cache, audio.bytes, theme, onThemeChanged, ::back,
+                    Page.Settings -> CacheSettingsPage(cache, audio.bytes, library.storage, manager, theme, onThemeChanged, ::back,
                         { page = Page.Entries }, { page = Page.About })
                     Page.Entries -> CacheEntriesPage(cache, ::back)
                     Page.About -> AboutPage(::back, openLink) { page = Page.Licenses }

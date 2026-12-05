@@ -5,6 +5,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.StatFs
 import android.os.SystemClock
+import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -12,6 +13,8 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+import com.soundlayer.resolver.ResolvedMediaSource
+import com.soundlayer.resolver.UrlNormalizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -27,6 +30,15 @@ internal class AudioDownloadTransfer(private val context: Context, private val l
     private val cache = AudioCacheManager.get(context)
     private val resolver = NetworkSourceController.create(context)
     private val adaptive = AdaptiveAudioDownload(cache, library)
+
+    fun materialize(audio: DownloadedAudio, destination: File): File {
+        val uri = (UrlNormalizer.parse(audio.source.link)?.normalizedUrl ?: audio.source.link).toUri()
+        val stream = NetworkStream(uri, ResolvedMediaSource(uri), audio.source.key, localFile = true,
+            adaptiveFile = library.file(audio.source.key), streamKeys = audio.streamKeys)
+        assembleAdaptive(stream, destination)
+        inspectAudio(destination)
+        return destination
+    }
 
     suspend fun run(task: AudioDownload): Boolean = withContext(Dispatchers.IO) {
         val source = task.source
@@ -71,7 +83,7 @@ internal class AudioDownloadTransfer(private val context: Context, private val l
                 artist = task.source.artist ?: metadata.artist,
                 durationMs = metadata.duration.takeIf { it > 0 } ?: task.source.durationMs,
             )
-            library.complete(key, source, staging.length())
+            library.publish(task, source, staging, downloadFormat(staging), coroutine)
         }
     }
 
@@ -218,6 +230,8 @@ internal class AudioDownloadTransfer(private val context: Context, private val l
 
     fun problem(error: Exception): DownloadProblem = when {
         error is DownloadTransferException -> error.problem
+        error is SecurityException -> DownloadProblem.Permission
+        storageError(error) == R.string.download_space -> DownloadProblem.Space
         error is RestartTransfer || error is CachedRepresentationChanged -> DownloadProblem.Changed
         !cache.hasNetwork -> DownloadProblem.Connection
         library.directory.exists() && StatFs(library.directory.path).availableBytes < DOWNLOAD_SPACE_RESERVE ->

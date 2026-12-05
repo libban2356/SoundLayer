@@ -26,6 +26,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
+import kotlin.coroutines.coroutineContext
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
@@ -61,7 +62,29 @@ internal class AdaptiveAudioDownload(private val cache: AudioCacheManager, priva
             throw DownloadTransferException(DownloadProblem.InvalidAudio)
         }
         val duration = selection.duration.takeIf { it > 0 } ?: task.source.durationMs
-        return library.complete(key, task.source.copy(durationMs = duration), bytes, selection.keys)
+        val source = task.source.copy(durationMs = duration)
+        val assembled = staging.resolveSibling("$key.assembled")
+        try {
+            val format = try {
+                assembleAdaptive(offline, assembled)
+                downloadFormat(assembled)
+            } catch (_: IOException) {
+                null
+            }
+            if (format != null && verify(offline.copy(
+                    source = offline.source.copy(uri = android.net.Uri.fromFile(assembled)),
+                    adaptiveFile = null, streamKeys = emptyList(),
+                ))) {
+                val published = library.publish(task, source, assembled, format, coroutineContext)
+                if (published) staging.deleteRecursively()
+                return published
+            }
+            // Preserve offline playback for segmented streams without a compatible standalone container.
+            coroutineContext.ensureActive()
+            return library.completeLegacy(key, source, bytes, selection.keys)
+        } finally {
+            assembled.delete()
+        }
     }
 
     private fun download(

@@ -29,7 +29,7 @@ class AudioLibraryTest {
         library.updateTask(input.key) { AudioDownload(input, DownloadPhase.Running) }
         assertTrue(library.directory.mkdirs())
         library.partial(input.key).writeBytes(ByteArray(42))
-        assertTrue(library.complete(input.key, input, 42))
+        assertTrue(library.completeLegacy(input.key, input, 42))
         val reopened = AudioLibrary(context)
         reopened.recover()
         assertTrue(reopened.state.value.tasks.isEmpty())
@@ -51,13 +51,14 @@ class AudioLibraryTest {
             library.updateTask(item.key) { AudioDownload(item, DownloadPhase.Running) }
         }
         library.updateTask(cancelled.key) { it?.copy(phase = DownloadPhase.Cancelling) }
-        assertFalse(library.complete(cancelled.key, cancelled, 42))
-        assertTrue(library.complete(broken.key, broken, 42))
+        assertFalse(library.completeLegacy(cancelled.key, cancelled, 42))
+        assertTrue(library.completeLegacy(broken.key, broken, 42))
         library.file(broken.key).writeBytes(ByteArray(2))
         val reopened = AudioLibrary(context)
         reopened.recover()
         assertFalse(reopened.partial(cancelled.key).exists())
         assertNull(reopened.downloaded(Uri.parse(broken.link), broken.key))
+        assertFalse(reopened.state.value.downloads.single().available)
         val resumed = reopened.state.value.tasks.single()
         assertEquals(active, resumed.source)
         assertEquals(DownloadPhase.Queued, resumed.phase)
@@ -76,10 +77,43 @@ class AudioLibraryTest {
         assertTrue(library.directory.mkdirs())
         library.updateTask(first.key) { AudioDownload(first, DownloadPhase.Running) }
         library.partial(first.key).writeBytes(ByteArray(16))
-        assertTrue(library.complete(first.key, first, 16))
+        assertTrue(library.completeLegacy(first.key, first, 16))
         library.deleteHistory()
         assertTrue(library.state.value.history.isEmpty())
         assertNotNull(library.downloaded(Uri.parse(first.link), first.key))
         assertNull(library.downloaded(Uri.parse(second.link), second.key))
+    }
+
+    @Test
+    fun pendingAndCompletedDownloadsMatchEquivalentLinksAcrossRepresentations() {
+        val first = source(1).copy(link = "https://youtu.be/abcdefghijk")
+        val sameVideo = source(2).copy(link = "https://music.youtube.com/watch?v=abcdefghijk")
+        val task = AudioDownload(first)
+        val audio = DownloadedAudio(first, 42, 0)
+        val state = AudioLibraryState(downloads = listOf(audio), tasks = listOf(task))
+        assertEquals(task, state.task(sameVideo))
+        assertEquals(audio, state.download(sameVideo))
+        assertNull(state.copy(downloads = listOf(audio.copy(available = false))).download(sameVideo))
+        assertNull(state.download(source(3)))
+    }
+
+    @Test
+    fun aTaskRetainsItsSelectedDirectoryAcrossRecovery() {
+        val source = source(1)
+        val tree = "content://test.documents/tree/downloads"
+        library.updateTask(source.key, durable = true) { AudioDownload(source, DownloadPhase.Running, destination = tree) }
+        val reopened = AudioLibrary(context)
+        reopened.recover()
+        assertEquals(tree, reopened.state.value.tasks.single().destination)
+    }
+
+    @Test
+    fun filenamesKeepTheContainerExtensionAndFitInTheFilesystemLimit() {
+        assertEquals("Birds_ Waves.ogg", downloadFileName("Birds/ Waves.ogg", DownloadFormat.Ogg))
+        assertEquals("Title (2).m4a", downloadFileName("Title", DownloadFormat.Mp4, 2))
+        val name = downloadFileName("音🎵".repeat(200), DownloadFormat.Wav, 12)
+        assertTrue(name.toByteArray().size < 255)
+        assertTrue(name.endsWith(" (12).wav"))
+        assertFalse(name.contains('\uFFFD'))
     }
 }

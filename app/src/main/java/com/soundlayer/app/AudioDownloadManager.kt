@@ -17,19 +17,52 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 internal class AudioDownloadManager private constructor(private val context: Application) {
     private val library = AudioLibrary.get(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val transfer = AudioDownloadTransfer(context, library)
     private val workers = mutableMapOf<String, Job>()
+    private val awaitingPermission = mutableListOf<LibrarySource>()
+    private val mutablePermissionRequested = MutableStateFlow(false)
+    val permissionRequested = mutablePermissionRequested.asStateFlow()
     private val mutableWorking = MutableStateFlow(false)
     val working = mutableWorking.asStateFlow()
     private val mutableMessages = MutableSharedFlow<Int>(extraBufferCapacity = 8)
     val messages = mutableMessages.asSharedFlow()
     val state = library.state
     private var active = false
-    private val recovery = scope.launch { withContext(Dispatchers.IO) { library.recover() } }
+    private val recovery = scope.launch {
+        withContext(Dispatchers.IO) {
+            library.recover()
+            migrate()
+        }
+        if (library.storage.needsPermission(null) && state.value.downloads.any { it.available && it.reference == null }) {
+            mutablePermissionRequested.value = true
+        }
+    }
+
+    private fun migrate() {
+        val failures = library.migrateDownloads(transfer::materialize)
+        if (failures > 0) feedback(R.string.download_migration_failed)
+    }
+
+    fun permissionReturned(granted: Boolean) {
+        mutablePermissionRequested.value = false
+        val sources = awaitingPermission.toList()
+        awaitingPermission.clear()
+        if (!granted) {
+            feedback(R.string.download_permission)
+            return
+        }
+        scope.launch {
+            recovery.join()
+            withContext(Dispatchers.IO) { migrate() }
+            sources.forEach(::enqueue)
+            restore()
+        }
+    }
 
     fun restore() {
         scope.launch {
@@ -42,21 +75,34 @@ internal class AudioDownloadManager private constructor(private val context: App
     fun enqueue(source: LibrarySource) {
         scope.launch {
             recovery.join()
+            withContext(Dispatchers.IO) { library.reconcileDownloads() }
+            val destination = library.storage.tree.value
+            val existing = state.value.task(source)
             when {
-                state.value.download(source)?.let { library.stream(it) } != null -> {
-                    feedback(R.string.downloaded)
+                state.value.download(source) != null -> feedback(R.string.downloaded)
+                existing == null && library.storage.needsPermission(destination) -> {
+                    awaitingPermission.add(source)
+                    mutablePermissionRequested.value = true
                 }
-                state.value.task(source) == null -> {
-                    library.updateTask(source.key) { AudioDownload(source) }
-                    feedback(R.string.download_added)
-                    startService()
+                existing == null -> {
+                    try {
+                        library.updateTask(source.key, durable = true) { AudioDownload(source, destination = destination) }
+                        feedback(R.string.download_added)
+                        startService()
+                    } catch (_: IOException) {
+                        feedback(R.string.download_storage)
+                    }
                 }
-                state.value.task(source)?.phase in setOf(DownloadPhase.Paused, DownloadPhase.Failed) -> {
-                    resume(source.key)
+                existing.phase in setOf(DownloadPhase.Paused, DownloadPhase.Failed) -> {
+                    resume(existing.source.key)
                 }
+                else -> feedback(existing.phase.label)
             }
         }
     }
+
+    suspend fun resolveDownload(input: String): SourceResolution =
+        NetworkSourceController.create(context).resolve(input)
 
     fun pause(key: String) {
         library.updateTask(key) { task ->
@@ -67,6 +113,12 @@ internal class AudioDownloadManager private constructor(private val context: App
     }
 
     fun resume(key: String) {
+        val task = state.value.tasks.firstOrNull { it.source.key == key } ?: return
+        if (library.storage.needsPermission(task.destination)) {
+            awaitingPermission.add(task.source)
+            mutablePermissionRequested.value = true
+            return
+        }
         library.updateTask(key) { task ->
             task?.takeIf { it.phase == DownloadPhase.Paused || it.phase == DownloadPhase.Failed }
                 ?.copy(phase = DownloadPhase.Queued, speed = 0, problem = null) ?: task
@@ -136,7 +188,10 @@ internal class AudioDownloadManager private constructor(private val context: App
                 workers[key] = scope.launch {
                     try {
                         val finished = transfer.run(running)
-                        if (finished) feedback(R.string.download_complete)
+                        if (finished) {
+                            val audio = state.value.download(task.source)
+                            feedback(if (audio?.adaptive == true) R.string.download_in_app_only else R.string.download_complete)
+                        }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -147,7 +202,7 @@ internal class AudioDownloadManager private constructor(private val context: App
                             )
                         }
                         if (state.value.task(task.source)?.phase == DownloadPhase.Failed) {
-                            feedback(R.string.download_failed_feedback)
+                            feedback(transfer.problem(error).label)
                         }
                     } finally {
                         withContext(NonCancellable) {

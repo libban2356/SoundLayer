@@ -68,7 +68,7 @@ class SourceLinkIntegrationTest {
         library.updateTask(record.key) { AudioDownload(record, phase = DownloadPhase.Running) }
         library.directory.mkdirs()
         library.partial(record.key).writeBytes(byteArrayOf(1, 2, 3))
-        assertTrue(library.complete(record.key, record.copy(link = "分享\n$newUrl"), 3))
+        assertTrue(library.completeLegacy(record.key, record.copy(link = "分享\n$newUrl"), 3))
         val reopened = AudioLibrary(context).also { it.recover() }
         assertNull(reopened.downloaded(Uri.parse("http://www.bilibili.com/video/BV1OtherVid0"), null))
         shadowOf(context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)

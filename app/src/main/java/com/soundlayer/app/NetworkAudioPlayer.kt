@@ -14,7 +14,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.FileDataSource
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
@@ -77,6 +77,7 @@ internal class NetworkAudioPlayer(
     private val mutableState = MutableStateFlow(NetworkAudioState())
     val state = mutableState.asStateFlow()
     private val cache = AudioCacheManager.get(context)
+    private val localSource = DefaultDataSource.Factory(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val player = ExoPlayer.Builder(context)
         .setLoadControl(object : DefaultLoadControl(
@@ -223,7 +224,7 @@ internal class NetworkAudioPlayer(
         }
         val data = when {
             offline != null -> offline
-            stream.localFile -> DataSource.Factory { FileDataSource() }
+            stream.localFile -> localSource
             bypassCache -> http
             else -> cache.factory(stream.cacheKey, type in setOf(C.CONTENT_TYPE_HLS, C.CONTENT_TYPE_DASH), upstream)
         }
