@@ -3,7 +3,6 @@ package com.soundlayer.app
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.StringRes
-import androidx.core.content.edit
 import com.soundlayer.resolver.MediaSourceResolution
 import com.soundlayer.resolver.MediaSourceResolution.Reason
 import com.soundlayer.resolver.MediaSourceResolver
@@ -12,21 +11,14 @@ import com.soundlayer.resolver.VideoPlatform
 import com.soundlayer.resolver.normalizedHost
 import com.soundlayer.resolver.parseHttpsUri
 import com.soundlayer.resolver.publicPlaybackHeaders
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.Locale
 
-internal data class SourceSelection(
-    val resolving: Boolean = false,
+internal data class SourceResolution(
+    val stream: NetworkStream? = null,
     val fallback: PlatformLink? = null,
     @StringRes val error: Int? = null,
 )
@@ -46,62 +38,25 @@ internal data class NetworkStream(
 internal class NetworkSourceController(
     context: Context,
     private val resolvers: List<MediaSourceResolver>,
-    private val onResolved: (NetworkStream, Boolean) -> Unit,
 ) {
     private val cache = AudioCacheManager.get(context)
-    private val preferences = context.getSharedPreferences("network_audio", Context.MODE_PRIVATE)
-    private val mutableDraft = MutableStateFlow(preferences.getString("source_url", null)
-        ?: preferences.getString("video_url", "").orEmpty())
-    val draft = mutableDraft.asStateFlow()
-    private val mutableSelection = MutableStateFlow(SourceSelection())
-    val selection = mutableSelection.asStateFlow()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var resolveJob: Job? = null
-    private var loadedOriginal: Uri? = null
 
-    fun editDraft(input: String) {
-        mutableDraft.value = input
-    }
-
-    fun resolve() {
-        resolveJob?.cancel()
-        val original = parseHttpsUri(draft.value)
-        if (original == null) {
-            mutableSelection.value = SourceSelection(error = R.string.network_invalid_link)
-            return
-        }
+    suspend fun resolve(input: String): SourceResolution {
+        val original = parseHttpsUri(input) ?: return SourceResolution(error = R.string.network_invalid_link)
         val platformLink = VideoPlatform.fromHost(original.normalizedHost())?.let { PlatformLink(original, it) }
-        mutableSelection.value = SourceSelection(resolving = true)
-        resolveJob = scope.launch {
-            val offline = !cache.hasNetwork
-            val earlyCache = if (offline) withContext(Dispatchers.IO) { cache.cachedProvider(original, true) } else null
-            val result = if (earlyCache == null) resolveOriginal(original) else null
-            val stream = earlyCache ?: when (result) {
-                is MediaSourceResolution.Ready -> NetworkStream(original, result.source)
-                else -> withContext(Dispatchers.IO) { cache.cachedProvider(original, offline) }
-            }
-            if (stream != null) {
-                if (!stream.cachedOnly) cache.remember(original, stream.source)
-                if (platformLink != null || stream.source.attribution != null || original.encodedQuery == null) {
-                    rememberOriginal(original)
-                }
-                onResolved(stream, loadedOriginal == original)
-                loadedOriginal = original
-                mutableSelection.value = SourceSelection()
-                return@launch
-            }
-            when (result) {
-                is MediaSourceResolution.Unavailable -> {
-                    mutableSelection.value = SourceSelection(fallback = platformLink, error = result.reason.message)
-                }
-                MediaSourceResolution.Unhandled -> {
-                    if (platformLink != null) rememberOriginal(original)
-                    val error = if (platformLink == null) R.string.network_invalid_link else null
-                    mutableSelection.value = SourceSelection(fallback = platformLink, error = error)
-                }
-                else -> Unit
-            }
+        val offline = !cache.hasNetwork
+        val earlyCache = if (offline) withContext(Dispatchers.IO) { cache.cachedProvider(original, true) } else null
+        val result = if (earlyCache == null) resolveOriginal(original) else null
+        val stream = earlyCache ?: when (result) {
+            is MediaSourceResolution.Ready -> NetworkStream(original, result.source)
+            else -> withContext(Dispatchers.IO) { cache.cachedProvider(original, offline) }
         }
+        if (stream != null) {
+            if (!stream.cachedOnly) cache.remember(original, stream.source)
+            return SourceResolution(stream = stream)
+        }
+        val error = (result as? MediaSourceResolution.Unavailable)?.reason?.message ?: R.string.network_invalid_link
+        return SourceResolution(fallback = platformLink, error = error)
     }
 
     suspend fun refresh(stream: NetworkStream): NetworkStream? {
@@ -117,14 +72,6 @@ internal class NetworkSourceController(
             withContext(Dispatchers.IO) { findSource(original) }
         } ?: MediaSourceResolution.Unavailable(Reason.Timeout)
     }
-
-    fun clear() {
-        resolveJob?.cancel()
-        loadedOriginal = null
-        mutableSelection.value = SourceSelection()
-    }
-
-    fun release() = scope.cancel()
 
     private suspend fun findSource(original: Uri): MediaSourceResolution {
         for (resolver in resolvers) {
@@ -148,13 +95,6 @@ internal class NetworkSourceController(
             if (result != MediaSourceResolution.Unhandled) return result
         }
         return MediaSourceResolution.Unhandled
-    }
-
-    private fun rememberOriginal(original: Uri) {
-        preferences.edit {
-            putString("source_url", original.toString())
-            remove("video_url")
-        }
     }
 
     private val Reason.message: Int

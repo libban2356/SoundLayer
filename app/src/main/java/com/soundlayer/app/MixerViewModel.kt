@@ -20,13 +20,9 @@ class MixerViewModel(application: Application) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
     private val mutableService = MutableStateFlow<MixerPlaybackService?>(null)
     val service = mutableService.asStateFlow()
-    private var foreground = false
-    private var resumeAfterPicker = false
-    private var pickerResultPending = false
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val service = (binder as MixerPlaybackService.LocalBinder).service
-            service.engine.setForeground(foreground)
             mutableService.value = service
         }
 
@@ -38,20 +34,7 @@ class MixerViewModel(application: Application) : AndroidViewModel(application) {
         Intent(application, MixerPlaybackService::class.java), connection, Context.BIND_AUTO_CREATE,
     )
 
-    fun setForeground(visible: Boolean) {
-        foreground = visible
-        service.value?.engine?.setForeground(visible)
-    }
-
-    fun openingPicker() {
-        val engine = service.value?.engine ?: return
-        resumeAfterPicker = engine.state.value.wantsPlayback
-        pickerResultPending = false
-        engine.pause()
-    }
-
     fun pickerReturned(uri: Uri?) {
-        pickerResultPending = true
         if (uri == null || uri.scheme != "content") return
         try {
             resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -60,18 +43,10 @@ class MixerViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val name = withContext(Dispatchers.IO) { displayName(uri) }
-            service.value?.engine?.addTrack(
-                name ?: getApplication<Application>().getString(R.string.local_audio), TrackSource.Document(uri),
+            service.value?.engine?.addDocument(
+                name ?: getApplication<Application>().getString(R.string.local_audio), uri,
             )
         }
-    }
-
-    fun resumeAfterPickerIfReady() {
-        if (!pickerResultPending) return
-        pickerResultPending = false
-        val shouldResume = resumeAfterPicker
-        resumeAfterPicker = false
-        if (shouldResume) service.value?.engine?.play()
     }
 
     private fun displayName(uri: Uri): String? {

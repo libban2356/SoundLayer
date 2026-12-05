@@ -223,7 +223,7 @@ class AudioCacheTest {
 
     @Test
     fun playerInitializesWithTheNetworkLoadControl() {
-        NetworkAudioPlayer(RuntimeEnvironment.getApplication(), AudioAttributes.DEFAULT, {}, {}).release()
+        NetworkAudioPlayer(RuntimeEnvironment.getApplication(), AudioAttributes.DEFAULT, {}).release()
     }
 
     @Test

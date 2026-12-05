@@ -16,6 +16,13 @@ android {
         versionName = "0.1.0"
     }
 
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".test"
+            versionNameSuffix = "-test"
+        }
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true

@@ -107,13 +107,23 @@ internal fun SettingsLink(label: String, enabled: Boolean = true, onClick: () ->
 }
 
 @Composable
-internal fun CacheSettingsPage(cache: AudioCacheManager, onBack: () -> Unit, onEntries: () -> Unit, onAbout: () -> Unit) {
+internal fun CacheSettingsPage(
+    cache: AudioCacheManager,
+    theme: AppTheme,
+    onThemeChanged: (AppTheme) -> Unit,
+    onBack: () -> Unit,
+    onEntries: () -> Unit,
+    onAbout: () -> Unit,
+) {
     val settings by cache.settings.collectAsStateWithLifecycle()
     val state = rememberCacheOperations(cache)
     var showLimits by rememberSaveable { mutableStateOf(false) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
     SettingsScaffold(R.string.settings, onBack) { modifier ->
         SettingsColumn(modifier) {
+            GroupTitle(R.string.appearance)
+            ThemeSetting(theme, onThemeChanged)
+            HorizontalDivider()
             GroupTitle(R.string.audio_cache)
             CacheSwitch(stringResource(R.string.cache_automatic), settings.enabled) { enabled ->
                 cache.update { it.copy(enabled = enabled) }

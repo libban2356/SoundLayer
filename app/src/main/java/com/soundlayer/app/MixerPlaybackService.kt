@@ -22,14 +22,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 class MixerPlaybackService : Service() {
-    lateinit var engine: MixerEngine
-        private set
-    internal lateinit var sources: NetworkSourceController
+    internal lateinit var engine: MixerEngine
         private set
     private val binder = LocalBinder()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var session: MediaSession
     private lateinit var notifications: NotificationManager
     private lateinit var openMixer: PendingIntent
@@ -41,16 +41,13 @@ class MixerPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        engine = MixerEngine(this)
-        sources = NetworkSourceController(
-            this, listOf(YtDlpResolver(this), WikimediaCommonsResolver, HttpsAudioSourceResolver), engine.network::load,
+        val sources = NetworkSourceController(
+            this, listOf(YtDlpResolver(this), WikimediaCommonsResolver, HttpsAudioSourceResolver),
         )
-        engine.network.refreshSource = sources::refresh
-        engine.addTrack(getString(R.string.rain), TrackSource.Sample(R.raw.rain))
-        engine.addTrack(getString(R.string.brown_noise), TrackSource.Sample(R.raw.brown_noise))
+        engine = MixerEngine(this, sources)
         notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(NotificationChannel(
-            CHANNEL_ID, getString(R.string.network_title), NotificationManager.IMPORTANCE_LOW,
+            CHANNEL_ID, getString(R.string.mixer_title), NotificationManager.IMPORTANCE_LOW,
         ))
         openMixer = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -59,36 +56,43 @@ class MixerPlaybackService : Service() {
         session = MediaSession(this, "SoundLayer").apply {
             setSessionActivity(openMixer)
             setCallback(object : MediaSession.Callback() {
-                override fun onPause() = engine.network.pause()
+                override fun onPause() = engine.pauseAll()
                 override fun onStop() = engine.pauseAll()
                 override fun onSeekTo(pos: Long) = seekNetwork(pos)
             })
         }
-        scope.launch { engine.network.state.collect { updateControls() } }
+        scope.launch {
+            engine.state.map { it.notificationTrack?.let(::mediaControls) }
+                .distinctUntilChanged().collect(::updateControls)
+        }
     }
 
     override fun onBind(intent: Intent): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_PAUSE) engine.network.pause()
-        if (!engine.network.state.value.wantsPlayback) stopSelf(startId)
+        if (intent?.action == ACTION_PAUSE) engine.pauseAll()
+        if (!engine.state.value.wantsPlayback) stopSelf(startId)
         return START_NOT_STICKY
     }
 
-    fun seekNetwork(positionMs: Long) {
-        engine.network.seek(positionMs)
-        updateControls()
+    private fun seekNetwork(positionMs: Long) {
+        engine.state.value.notificationTrack?.let { track -> engine.seek(track.id, positionMs) }
+        updateControls(engine.state.value.notificationTrack?.let(::mediaControls))
     }
+
+    private fun mediaControls(track: TrackState) = MediaControls(
+        track.id, track.config.name, track.network?.metadata?.artist?.toString(),
+        track.network?.durationMs ?: 0L, track.network?.seekable == true, track.isPlaying,
+    )
 
     // Android exempts notifications linked to a valid media session token.
     @SuppressLint("NotificationPermission")
-    private fun updateControls() {
-        val state = engine.network.state.value
-        if (!state.wantsPlayback) {
+    private fun updateControls(track: MediaControls?) {
+        if (track == null) {
             session.isActive = false
             if (foreground) {
                 session.setPlaybackState(PlaybackState.Builder()
-                    .setState(PlaybackState.STATE_STOPPED, engine.network.positionMs, 0f)
+                    .setState(PlaybackState.STATE_STOPPED, 0L, 0f)
                     .build())
                 foreground = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -97,20 +101,20 @@ class MixerPlaybackService : Service() {
             return
         }
 
-        val title = state.metadata.title?.toString() ?: getString(R.string.network_title)
-        val artist = state.metadata.artist?.toString()
+        val title = track.title
+        val artist = track.artist
         session.setMetadata(MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, title)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, state.durationMs)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, track.durationMs)
             .build())
         val actions = PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_STOP or
-            (if (state.seekable) PlaybackState.ACTION_SEEK_TO else 0L)
+            (if (track.seekable) PlaybackState.ACTION_SEEK_TO else 0L)
         session.setPlaybackState(PlaybackState.Builder()
             .setActions(actions)
             .setState(
-                if (state.buffering) PlaybackState.STATE_BUFFERING else PlaybackState.STATE_PLAYING,
-                engine.network.positionMs, if (state.isPlaying) 1f else 0f,
+                if (track.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_BUFFERING,
+                engine.position(track.id), if (track.isPlaying) 1f else 0f,
             )
             .build())
         session.isActive = true
@@ -144,8 +148,7 @@ class MixerPlaybackService : Service() {
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
                 foreground = true
             } catch (_: IllegalStateException) {
-                engine.pauseAll()
-                engine.network.reportForegroundError()
+                engine.reportForegroundError()
                 stopSelf()
             }
         }
@@ -153,11 +156,19 @@ class MixerPlaybackService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
-        sources.release()
         session.release()
         engine.release()
         super.onDestroy()
     }
+
+    private data class MediaControls(
+        val id: Long,
+        val title: String,
+        val artist: String?,
+        val durationMs: Long,
+        val seekable: Boolean,
+        val isPlaying: Boolean,
+    )
 
     private companion object {
         const val CHANNEL_ID = "network_playback"

@@ -4,23 +4,17 @@
     <string name="rain">轻雨</string>
     <string name="brown_noise">棕噪音</string>
     <string name="built_in">内置样例</string>
-    <string name="local_audio">本地音频</string>
+    <string name="local_audio">本地音源</string>
     <string name="track_volume">调整 %1$s 的音量</string>
     <string name="volume_percent">%1$d%%</string>
-    <string name="remove_track">移除</string>
-    <string name="remove_track_named">移除 %1$s</string>
-    <string name="add_track">添加本地音频</string>
-    <string name="play_mix">播放</string>
     <string name="pause_mix">暂停</string>
-    <string name="empty_mixer">添加本地音频，开始新的混音。</string>
+    <string name="empty_mixer">点击右下角的加号添加音源。</string>
     <string name="track_loading">正在准备音频…</string>
     <string name="track_unreadable">无法读取此文件，请重新选择。</string>
     <string name="track_undecodable">无法解码此文件，请选择其他音频。</string>
     <string name="focus_unavailable">暂时无法播放，请稍后重试。</string>
     <string name="picker_unavailable">此设备没有可用的系统文件选择器。</string>
     <string name="network_title">网络音源</string>
-    <string name="network_add">添加链接</string>
-    <string name="network_hide_input">收起输入</string>
     <string name="network_url">媒体页面或已获授权的 HTTPS 音频地址</string>
     <string name="network_resolve">解析</string>
     <string name="network_platform_open">已识别 %1$s 链接。可在原平台打开。</string>
@@ -34,10 +28,7 @@
     <string name="network_unsupported">无法播放此音源，请使用设备支持的 HTTPS 音频文件。</string>
     <string name="network_foreground_error">无法启动后台播放，请在混音台重试。</string>
     <string name="network_audio">网络音频</string>
-    <string name="network_volume">ASMR 音量</string>
     <string name="network_progress">网络音频播放进度</string>
-    <string name="network_play">播放网络音频</string>
-    <string name="network_pause">暂停网络音频</string>
     <string name="network_resolving">正在解析音源…</string>
     <string name="network_attribution">查看来源与许可 · %1$s</string>
     <string name="network_resolver_connection">无法连接音源提供方，请检查网络后重新解析。</string>
@@ -86,7 +77,7 @@
     <string name="cache_unknown_source">网络音源 · %1$s</string>
     <string name="about">关于</string>
     <string name="about_version">版本 %1$s</string>
-    <string name="about_description">SoundLayer 是 Android 多音轨混音器，可将 ASMR、本地音频和环境音叠加，并分别调整音量。支持网络音源和流式磁盘缓存，满足缓存完整性等条件时可离线复用。</string>
+    <string name="about_description">SoundLayer 是 Android 多音轨混音器，可将网络音源、本地音频和环境音叠加，并分别调整音量。支持网络音源和流式磁盘缓存，满足缓存完整性等条件时可离线复用。</string>
     <string name="about_project">GitHub · %1$s</string>
     <string name="about_project_license">项目许可证 · GPL-3.0-only</string>
     <string name="about_licenses">开源许可证</string>
@@ -102,4 +93,28 @@
     <string name="license_ejs" translatable="false">yt-dlp-ejs 0.8.0 · Unlicense / ISC / MIT</string>
     <string name="license_openssl" translatable="false">OpenSSL 3.5.2 · Apache-2.0</string>
     <string name="license_samples">原创内置环境音 · CC0 1.0</string>
+    <string name="add_source">添加音源</string>
+    <string name="add_local_source">添加本地音源</string>
+    <string name="add_network_source">添加网络音源</string>
+    <string name="source_settings">音源设置</string>
+    <string name="source_name">音源名称</string>
+    <string name="source_link">音源链接</string>
+    <string name="source_name_required">请输入音源名称。</string>
+    <string name="source_save">保存</string>
+    <string name="source_more">%1$s 的更多操作</string>
+    <string name="source_delete">删除</string>
+    <string name="source_drag">按住拖动以调整 %1$s 的顺序</string>
+    <string name="source_move_up">上移</string>
+    <string name="source_move_down">下移</string>
+    <string name="source_mute">将 %1$s 静音</string>
+    <string name="source_unmute">取消 %1$s 的静音</string>
+    <string name="source_play">播放 %1$s</string>
+    <string name="source_pause">暂停 %1$s</string>
+    <string name="mix_play_all">播放全部音源</string>
+    <string name="mix_pause_all">暂停全部音源</string>
+    <string name="appearance">外观</string>
+    <string name="app_theme">应用主题</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_light">浅色模式</string>
+    <string name="theme_dark">深色模式</string>
 </resources>

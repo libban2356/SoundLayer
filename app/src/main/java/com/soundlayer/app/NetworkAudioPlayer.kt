@@ -65,16 +65,13 @@ data class NetworkAudioState(
     val seekable: Boolean = false,
     val durationMs: Long = 0,
     val waitingForNetwork: Boolean = false,
-    val volume: Float = 0.55f,
     @StringRes val error: Int? = null,
-    @StringRes val playbackMessage: Int? = null,
 )
 
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class NetworkAudioPlayer(
     context: Context,
     attributes: AudioAttributes,
-    private val onPlaybackStopped: () -> Unit,
     private val onBecomingNoisy: () -> Unit,
 ) {
     private val mutableState = MutableStateFlow(NetworkAudioState())
@@ -94,7 +91,9 @@ internal class NetworkAudioPlayer(
             DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME,
         ) {
             override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
-                if (parameters.bufferedDurationUs >= 15_000_000 && !cache.allowExtraBuffer()) return false
+                if (parameters.bufferedDurationUs >= 15_000_000 &&
+                    (!parameters.playWhenReady || !cache.allowExtraBuffer())
+                ) return false
                 return super.shouldContinueLoading(parameters)
             }
         })
@@ -183,11 +182,7 @@ internal class NetworkAudioPlayer(
         })
     }
 
-    fun load(stream: NetworkStream, sameOriginal: Boolean) {
-        val position = if (sameOriginal && state.value.error != null) resumePositionMs else 0L
-        clear()
-        prepare(stream, position)
-    }
+    fun load(stream: NetworkStream) = prepare(stream, 0L)
 
     private fun prepare(stream: NetworkStream, position: Long) {
         source = stream
@@ -283,9 +278,8 @@ internal class NetworkAudioPlayer(
     }
 
     fun play() {
-        mutableState.value = state.value.copy(playbackMessage = null)
         if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
-        if (player.playerError != null && !recovering) {
+        if ((player.playerError != null || state.value.error != null) && !recovering) {
             lastRefreshPositionMs = null
             lastUnexpectedEndPositionMs = null
             repairAttempted = false
@@ -321,33 +315,13 @@ internal class NetworkAudioPlayer(
         }
     }
 
-    fun setVolume(volume: Float) {
-        val gain = volume.coerceIn(0f, 1f)
+    fun setVolume(gain: Float) {
         player.volume = gain
-        mutableState.value = state.value.copy(volume = gain)
-    }
-
-    fun reportForegroundError() {
-        mutableState.value = state.value.copy(playbackMessage = R.string.network_foreground_error)
-    }
-
-    fun clear() {
-        cancelRecovery()
-        source = null
-        awaitingReady = false
-        resumePositionMs = 0L
-        lastRefreshPositionMs = null
-        lastUnexpectedEndPositionMs = null
-        bypassCache = false
-        repairAttempted = false
-        player.pause()
-        player.clearMediaItems()
-        mutableState.value = NetworkAudioState(volume = state.value.volume)
-        onPlaybackStopped()
     }
 
     fun release() {
         scope.cancel()
+        source = null
         player.release()
     }
 
@@ -386,7 +360,8 @@ internal class NetworkAudioPlayer(
                     }
                     repairCache -> {
                         if (cache.hasBytes(stream.cacheKey)) {
-                            cache.remove(stream.cacheKey)
+                            // Other tracks may still read this resource. Retry this channel upstream.
+                            bypassCache = true
                             stream
                         } else null
                     }
@@ -425,13 +400,16 @@ internal class NetworkAudioPlayer(
         if (player.playbackState == Player.STATE_READY && awaitingReady) {
             awaitingReady = false
             if (!player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) {
+                player.pause()
                 player.stop()
-                mutableState.value = current.copy(preparing = false, error = R.string.network_unsupported)
+                mutableState.value = current.copy(preparing = false, wantsPlayback = false,
+                    isPlaying = false, buffering = false, error = R.string.network_unsupported)
                 return
             }
         }
         val duration = player.duration.coerceAtLeast(0)
-        val wantsPlayback = player.playWhenReady && (player.playerError == null || recovering) &&
+        val wantsPlayback = player.playWhenReady && (current.error == null || recovering) &&
+            (player.playerError == null || recovering) &&
             player.playbackState != Player.STATE_ENDED
         mutableState.value = current.copy(
             hasStream = true,
@@ -444,7 +422,6 @@ internal class NetworkAudioPlayer(
             seekable = player.isCurrentMediaItemSeekable && duration > 0,
             durationMs = duration,
         )
-        if (current.wantsPlayback && !wantsPlayback) onPlaybackStopped()
     }
 
     private companion object {
