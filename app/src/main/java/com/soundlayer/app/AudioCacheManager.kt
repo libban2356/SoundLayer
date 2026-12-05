@@ -90,7 +90,11 @@ internal data class AudioCacheEntry(
     val complete: Boolean,
 )
 
-internal class CachedLengthChanged : IOException("Upstream audio length no longer matches the cached resource")
+internal class CachedRepresentationChanged : IOException("Upstream audio no longer matches the cached resource")
+private const val CONTENT_ETAG = "soundlayer.etag"
+
+internal fun strongEtag(value: String?): String? =
+    value?.takeIf { it.length >= 2 && it.startsWith('"') && it.endsWith('"') }
 
 /** Owns the on-disk cache for the lifetime of the app process. Initialize and inspect it on I/O threads. */
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -227,21 +231,30 @@ internal class AudioCacheManager(
                 setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "webm", "m3u8", "mpd")
         } ?: source.uri.host?.let { "$it · ${key.take(8)}" }
         val record = JSONObject().put("title", title).put("artist", source.artist)
-            .put("license", source.attribution?.license)
+            .put("license", source.attribution?.license).put("original", original.toString())
+            .put("accessed", System.currentTimeMillis())
+            .put("segmented", source.uri.lastPathSegment?.substringAfterLast('.')?.lowercase() in setOf("m3u8", "mpd"))
         catalog.edit {
             putString("entry/$key", record.toString())
-            if (source.cacheIdentity != null) putString(alias(original), key)
+            putString(alias(original), key)
         }
     }
 
     /** Reopen a provider asset by its original page, without persisting its temporary stream URL. */
-    fun cachedProvider(original: Uri, allowPartial: Boolean): NetworkStream? {
-        val key = catalog.getString(alias(original), null) ?: return null
+    fun keyFor(original: Uri): String? = catalog.getString(alias(original), null)
+        ?: audioCacheKey(ResolvedMediaSource(original)).takeIf { descriptor(it) != null }
+
+    fun titleFor(key: String): String? = descriptor(key)?.optString("title")?.ifBlank { null }
+
+    fun cachedProvider(original: Uri, allowPartial: Boolean, preferredKey: String? = null): NetworkStream? {
+        val key = preferredKey ?: keyFor(original) ?: return null
         val disk = storage?.disk ?: return null
+        val record = descriptor(key) ?: return null
+        if (record.optBoolean("segmented")) return null
         if (allowPartial) {
             if (disk.getCachedBytes(key, 0, C.LENGTH_UNSET.toLong()) == 0L) return null
         } else if (!complete(disk, key)) return null
-        val record = descriptor(key) ?: return null
+        catalog.edit { putString("entry/$key", record.put("accessed", System.currentTimeMillis()).toString()) }
         val source = ResolvedMediaSource(
             uri = original,
             title = record.optString("title").ifEmpty { null },
@@ -262,7 +275,29 @@ internal class AudioCacheManager(
         return length > 0 && disk.isCached(key, 0, length)
     }
 
-    fun manifestSource(key: String, http: DataSource.Factory): DataSource {
+    fun contentLength(key: String): Long? = storage?.disk?.let {
+        ContentMetadata.getContentLength(it.getContentMetadata(key)).takeIf { length -> length > 0 }
+    }
+
+    fun etagFor(key: String): String? = storage?.disk?.getContentMetadata(key)?.get(CONTENT_ETAG, null as String?)
+
+    fun downloadSource(key: String, upstream: DataSource.Factory?, segmented: Boolean = false): DataSource {
+        val current = storage
+        if (current == null && upstream != null) return upstream.createDataSource()
+        return CachePlaybackDataSource(current, key, segmented, upstream, readOnlyDownload = true)
+    }
+
+    fun <T> protectDownload(key: String, transfer: () -> T): T {
+        val current = storage ?: return transfer()
+        synchronized(current.disk) { current.evictor.retainGroup(key) }
+        try {
+            return transfer()
+        } finally {
+            synchronized(current.disk) { current.evictor.releaseGroup(current.disk, key) }
+        }
+    }
+
+    fun manifestSource(key: String, http: DataSource.Factory, preferCache: Boolean = false): DataSource {
         val network = http.createDataSource()
         return object : DataSource {
             private val listeners = mutableListOf<TransferListener>()
@@ -277,7 +312,7 @@ internal class AudioCacheManager(
             }
 
             override fun open(dataSpec: DataSpec): Long {
-                val initial = if (hasNetwork) network else cached(dataSpec) ?: network
+                val initial = if (hasNetwork && !preferCache) network else cached(dataSpec) ?: network
                 active = initial
                 return try {
                     initial.open(dataSpec)
@@ -349,6 +384,7 @@ internal class AudioCacheManager(
         private val key: String,
         private val segmented: Boolean,
         private val upstream: DataSource.Factory?,
+        private val readOnlyDownload: Boolean = false,
     ) : DataSource {
         private val listeners = mutableListOf<TransferListener>()
         private fun create(write: Boolean) = storage?.let {
@@ -358,7 +394,7 @@ internal class AudioCacheManager(
                     DataSource.Factory {
                         val http = upstreamFactory.createDataSource()
                         if (segmented || http !is DefaultHttpDataSource) http
-                        else checkHttpLength(http, it.disk, key)
+                        else checkHttpRepresentation(http, it.disk, key)
                     }
                 },
                 flags = CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR or
@@ -416,7 +452,7 @@ internal class AudioCacheManager(
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val next = (if (settings.value.enabled && upstream != null) dataSource else readOnly)
+            val next = (if (settings.value.enabled && upstream != null && !readOnlyDownload) dataSource else readOnly)
                 ?: throw IOException("Audio cache unavailable")
             if (attached.add(next)) listeners.forEach(next::addTransferListener)
             active = next
@@ -435,7 +471,7 @@ internal class AudioCacheManager(
         }
     }
 
-    private fun checkHttpLength(http: DefaultHttpDataSource, disk: SimpleCache, key: String): DataSource =
+    private fun checkHttpRepresentation(http: DefaultHttpDataSource, disk: SimpleCache, key: String): DataSource =
         object : DataSource by http {
             private fun verify(headers: Map<String, List<String>>, status: Int) {
                 fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, true) }?.value?.firstOrNull()
@@ -443,14 +479,22 @@ internal class AudioCacheManager(
                     ?: if (status == 200 && header("Content-Encoding").let { it == null || it.equals("identity", true) }) {
                         header("Content-Length")?.toLongOrNull()
                     } else null
-                if (total == null || total < 0) return
+                val length = total?.takeIf { it >= 0 }
+                val tag = strongEtag(header("ETag"))
                 synchronized(disk) {
-                    val cachedLength = ContentMetadata.getContentLength(disk.getContentMetadata(key))
-                    if (cachedLength >= 0 && total != cachedLength) throw CachedLengthChanged()
-                    if (cachedLength < 0 && status != 416 && settings.value.enabled) {
+                    val current = disk.getContentMetadata(key)
+                    val cachedLength = ContentMetadata.getContentLength(current)
+                    val cachedTag = current.get(CONTENT_ETAG, null as String?)
+                    if ((length != null && cachedLength >= 0 && length != cachedLength) ||
+                        (tag != null && cachedTag != null && tag != cachedTag)) {
+                        throw CachedRepresentationChanged()
+                    }
+                    if (status != 416 && settings.value.enabled &&
+                        ((length != null && cachedLength < 0) || (tag != null && cachedTag == null))) {
                         // A bounded Range response can reveal the whole length before the tail is cached.
                         val metadata = ContentMetadataMutations()
-                        ContentMetadataMutations.setContentLength(metadata, total)
+                        if (length != null) ContentMetadataMutations.setContentLength(metadata, length)
+                        if (tag != null) metadata.set(CONTENT_ETAG, tag)
                         try {
                             disk.applyContentMetadataMutations(key, metadata)
                         } catch (error: Cache.CacheException) {
@@ -488,7 +532,7 @@ internal class AudioCacheManager(
         )
 
         private val pendingFiles = mutableMapOf<File, Pending>()
-        val hasProtectedFragments get() = pendingFiles.isNotEmpty() || evictor.hasReaders
+        val hasProtectedFragments get() = pendingFiles.isNotEmpty() || evictor.hasReaders || evictor.hasDownloads
 
         fun isProtected(key: String) = pendingFiles.values.any { it.key == key } || evictor.hasReader(key)
 
@@ -640,9 +684,30 @@ internal class AudioCacheManager(
         private val order = sortedSetOf(compareBy(CacheSpan::lastTouchTimestamp, CacheSpan::key, CacheSpan::position))
         private val readers = mutableMapOf<Fragment, Int>()
         private val deferred = mutableSetOf<Fragment>()
+        private val downloadGroups = mutableMapOf<String, Int>()
         private var initialized = false
         val hasReaders get() = readers.isNotEmpty()
+        val hasDownloads get() = downloadGroups.isNotEmpty()
         fun hasReader(key: String) = readers.keys.any { it.key == key }
+        fun groupRetained(key: String) = key.substringBefore('/') in downloadGroups
+
+        fun retainGroup(key: String) {
+            downloadGroups[key] = (downloadGroups[key] ?: 0) + 1
+            changed()
+        }
+
+        fun releaseGroup(cache: SimpleCache, key: String) {
+            val remaining = downloadGroups.getValue(key) - 1
+            if (remaining == 0) downloadGroups.remove(key) else downloadGroups[key] = remaining
+            if (remaining == 0) {
+                deferred.filter { it.key.substringBefore('/') == key && it !in readers }.forEach { fragment ->
+                    cache.getCachedSpans(fragment.key).firstOrNull { it.position == fragment.position }
+                        ?.let(cache::removeSpan)
+                }
+            }
+            trim(cache)
+            changed()
+        }
 
         private fun CacheSpan.fragment() = Fragment(key, position)
 
@@ -661,7 +726,7 @@ internal class AudioCacheManager(
                 return
             }
             readers.remove(fragment)
-            if (deferred.remove(fragment)) {
+            if (!groupRetained(span.key) && deferred.remove(fragment)) {
                 cache.getCachedSpans(span.key).firstOrNull { it.position == span.position }?.let(cache::removeSpan)
             }
             trim(cache)
@@ -670,7 +735,7 @@ internal class AudioCacheManager(
 
         fun deferIfPinned(span: CacheSpan): Boolean {
             val fragment = span.fragment()
-            if (fragment !in readers) return false
+            if (fragment !in readers && !groupRetained(span.key)) return false
             deferred.add(fragment)
             return true
         }
@@ -686,7 +751,7 @@ internal class AudioCacheManager(
             var space = cache.cacheSpace
             if (space <= target) return
             // Deleting a span updates the sorted set via onSpanRemoved.
-            val candidates = order.asSequence().filter { it.fragment() !in readers }.iterator()
+            val candidates = order.asSequence().filter { it.fragment() !in readers && !groupRetained(it.key) }.iterator()
             val victims = mutableListOf<CacheSpan>()
             while (space > target && candidates.hasNext()) {
                 val span = candidates.next()

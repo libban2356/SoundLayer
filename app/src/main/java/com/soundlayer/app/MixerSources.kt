@@ -24,7 +24,7 @@ internal sealed interface TrackSource {
         override val typeLabel get() = R.string.local_audio
     }
 
-    data class Network(val link: String) : TrackSource {
+    data class Network(val link: String, val preferredKey: String? = null) : TrackSource {
         override val typeLabel get() = R.string.network_title
     }
 }
@@ -101,6 +101,7 @@ internal class MixerSourceStore(private val context: Context) {
                 .put("id", config.id)
                 .put("type", type)
                 .put("location", location)
+                .put("sourceKey", (config.source as? TrackSource.Network)?.preferredKey)
                 .put("name", config.defaultName)
                 .put("customName", config.customName)
                 .put("volume", config.volume.toDouble())
@@ -114,7 +115,9 @@ internal class MixerSourceStore(private val context: Context) {
         val source = when (entry.optString("type")) {
             "sample" -> TrackSource.Sample.entries.firstOrNull { it.name == location }
             "document" -> location.toUri().takeIf { it.scheme == "content" }?.let(TrackSource::Document)
-            "network" -> location.takeIf { it.isNotBlank() }?.let(TrackSource::Network)
+            "network" -> location.takeIf { it.isNotBlank() }?.let {
+                TrackSource.Network(it, entry.optString("sourceKey").ifBlank { null })
+            }
             else -> null
         } ?: return null
         val id = entry.optLong("id", -1L).takeIf { it >= 0 } ?: return null

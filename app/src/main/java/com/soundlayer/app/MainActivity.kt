@@ -21,6 +21,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
+    private val library by lazy { AudioLibrary.get(this) }
+    private val downloads by lazy { AudioDownloadManager.get(this) }
     private val mixer by lazy { ViewModelProvider(this)[MixerViewModel::class.java] }
     private val selectAudio = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         mixer.pickerReturned(if (result.resultCode == RESULT_OK) result.data?.data else null)
@@ -44,17 +46,26 @@ class MainActivity : ComponentActivity() {
             SoundLayerTheme(dark) {
                 SoundLayerNavigation(
                     cache = AudioCacheManager.get(applicationContext),
+                    library = library,
+                    manager = downloads,
+                    engine = playback?.engine,
                     theme = theme,
                     onThemeChanged = { theme = it; preferences.mode = it },
                     openLink = { openPlatformLink(it.toUri()) },
-                ) { openMenu ->
+                ) { audio, openMenu, openTask ->
                     playback?.let { service ->
                         val state by service.engine.state.collectAsStateWithLifecycle()
-                        MixerScreen(state, service.engine, openMenu, ::openAudioPicker, ::openPlatformLink)
+                        MixerScreen(state, service.engine, openMenu, ::openAudioPicker, ::openPlatformLink,
+                            audio, downloads, openTask)
                     }
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        downloads.restore()
     }
 
     private fun openPlatformLink(uri: Uri) {

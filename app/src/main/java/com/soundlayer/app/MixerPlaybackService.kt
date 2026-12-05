@@ -15,8 +15,6 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.ServiceCompat
-import com.soundlayer.resolver.HttpsAudioSourceResolver
-import com.soundlayer.resolver.YtDlpResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,9 +39,7 @@ class MixerPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        val sources = NetworkSourceController(
-            this, listOf(YtDlpResolver(this), WikimediaCommonsResolver, HttpsAudioSourceResolver),
-        )
+        val sources = NetworkSourceController.create(this)
         engine = MixerEngine(this, sources)
         notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(NotificationChannel(

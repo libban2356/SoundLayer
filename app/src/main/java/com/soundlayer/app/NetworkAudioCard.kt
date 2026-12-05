@@ -147,7 +147,7 @@ private fun embeddedArtwork(data: ByteArray?) = produceState<ImageBitmap?>(null,
     }
 }
 
-private fun timestamp(ms: Long): String {
+internal fun timestamp(ms: Long): String {
     val seconds = ms / 1_000
     val hours = seconds / 3_600
     return if (hours > 0) String.format(Locale.ROOT, "%d:%02d:%02d", hours, seconds / 60 % 60, seconds % 60)

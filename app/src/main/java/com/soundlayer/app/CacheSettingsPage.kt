@@ -109,6 +109,7 @@ internal fun SettingsLink(label: String, enabled: Boolean = true, onClick: () ->
 @Composable
 internal fun CacheSettingsPage(
     cache: AudioCacheManager,
+    downloadedBytes: Long,
     theme: AppTheme,
     onThemeChanged: (AppTheme) -> Unit,
     onBack: () -> Unit,
@@ -131,7 +132,7 @@ internal fun CacheSettingsPage(
             state.usage?.let { usage ->
                 val limit = settings.limit
                 val used = capacityLabel(usage.bytes)
-                Text(stringResource(R.string.cache_used, used))
+                Text(stringResource(R.string.cache_used, used, capacityLabel(limit)))
                 if (limit != null) {
                     LinearProgressIndicator(
                         progress = { (usage.bytes.toDouble() / limit).coerceIn(0.0, 1.0).toFloat() },
@@ -144,6 +145,9 @@ internal fun CacheSettingsPage(
                 showLimits = true
             }
             SettingsLink(stringResource(R.string.cache_entries), !state.busy, onEntries)
+            HorizontalDivider()
+            Text(stringResource(R.string.download_storage_summary, storageSize(downloadedBytes)))
+            Text(stringResource(R.string.download_cache_excluded), style = MaterialTheme.typography.bodySmall)
             SettingsLink(
                 stringResource(R.string.cache_clear),
                 !state.busy && state.usage?.let { it.bytes > 0 || it.protected } == true,

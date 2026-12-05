@@ -3,12 +3,16 @@ package com.soundlayer.app
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.StringRes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.StreamKey
+import androidx.media3.datasource.DefaultHttpDataSource
 import com.soundlayer.resolver.MediaSourceResolution
 import com.soundlayer.resolver.MediaSourceResolution.Reason
 import com.soundlayer.resolver.MediaSourceResolver
 import com.soundlayer.resolver.ResolvedMediaSource
 import com.soundlayer.resolver.VideoPlatform
 import com.soundlayer.resolver.normalizedHost
+import com.soundlayer.resolver.mediaUserAgent
 import com.soundlayer.resolver.parseHttpsUri
 import com.soundlayer.resolver.publicPlaybackHeaders
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +20,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.Locale
+import java.util.Collections
 
 internal data class SourceResolution(
     val stream: NetworkStream? = null,
@@ -25,34 +30,62 @@ internal data class SourceResolution(
 
 internal data class PlatformLink(val original: Uri, val platform: VideoPlatform)
 
+@androidx.annotation.OptIn(UnstableApi::class)
 internal data class NetworkStream(
     val original: Uri,
     val source: ResolvedMediaSource,
     val cacheKey: String = audioCacheKey(source),
     val cachedOnly: Boolean = false,
+    val localFile: Boolean = false,
+    val adaptiveFile: java.io.File? = null,
+    val streamKeys: List<StreamKey> = emptyList(),
 ) {
     val canRefresh: Boolean
-        get() = VideoPlatform.fromHost(original.normalizedHost()) != null || source.attribution != null
+        get() = !localFile && (cachedOnly || VideoPlatform.fromHost(original.normalizedHost()) != null ||
+            source.attribution != null)
 }
+
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun NetworkStream.httpFactory(): DefaultHttpDataSource.Factory = DefaultHttpDataSource.Factory()
+    .setUserAgent(source.requestHeaders["user-agent"] ?: mediaUserAgent)
+    .setDefaultRequestProperties(source.requestHeaders)
+    .setConnectTimeoutMs(8_000)
+    .setReadTimeoutMs(8_000)
 
 internal class NetworkSourceController(
     context: Context,
     private val resolvers: List<MediaSourceResolver>,
 ) {
     private val cache = AudioCacheManager.get(context)
+    private val library = AudioLibrary.get(context)
+    private val resolvedInProcess = Collections.synchronizedMap(object : LinkedHashMap<String, NetworkStream>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, NetworkStream>?) = size > 32
+    })
 
-    suspend fun resolve(input: String): SourceResolution {
+    suspend fun resolve(input: String, preferredKey: String? = null, forDownload: Boolean = false,
+        fresh: Boolean = false): SourceResolution {
         val original = parseHttpsUri(input) ?: return SourceResolution(error = R.string.network_invalid_link)
         val platformLink = VideoPlatform.fromHost(original.normalizedHost())?.let { PlatformLink(original, it) }
         val offline = !cache.hasNetwork
-        val earlyCache = if (offline) withContext(Dispatchers.IO) { cache.cachedProvider(original, true) } else null
+        val alias = originalAudioLink(input) ?: input
+        val earlyCache = if (fresh) null else withContext(Dispatchers.IO) {
+            val key = preferredKey ?: cache.keyFor(original)
+            val downloaded = if (forDownload) null else library.downloaded(original, key)
+            downloaded ?: cache.cachedProvider(original, allowPartial = offline, preferredKey = key)
+                ?: resolvedInProcess[alias]?.takeIf { !offline && (key == null || it.cacheKey == key) }
+        }
         val result = if (earlyCache == null) resolveOriginal(original) else null
         val stream = earlyCache ?: when (result) {
             is MediaSourceResolution.Ready -> NetworkStream(original, result.source)
-            else -> withContext(Dispatchers.IO) { cache.cachedProvider(original, offline) }
+            else -> if (fresh) null else withContext(Dispatchers.IO) {
+                cache.cachedProvider(original, offline, preferredKey)
+            }
         }
         if (stream != null) {
-            if (!stream.cachedOnly) cache.remember(original, stream.source)
+            if (!stream.cachedOnly && !stream.localFile) {
+                cache.remember(original, stream.source)
+                if (stream.canRefresh) resolvedInProcess[alias] = stream
+            }
             return SourceResolution(stream = stream)
         }
         val error = (result as? MediaSourceResolution.Unavailable)?.reason?.message ?: R.string.network_invalid_link
@@ -63,7 +96,9 @@ internal class NetworkSourceController(
         if (!stream.canRefresh) return null
         val result = resolveOriginal(stream.original) as? MediaSourceResolution.Ready ?: return null
         cache.remember(stream.original, result.source)
-        return NetworkStream(stream.original, result.source)
+        return NetworkStream(stream.original, result.source).also {
+            originalAudioLink(stream.original.toString())?.let { alias -> resolvedInProcess[alias] = it }
+        }
     }
 
     private suspend fun resolveOriginal(original: Uri): MediaSourceResolution {
@@ -106,4 +141,17 @@ internal class NetworkSourceController(
             Reason.Runtime -> R.string.network_resolver_runtime
             Reason.Unavailable -> R.string.network_source_unavailable
         }
+
+    companion object {
+        private var instance: NetworkSourceController? = null
+
+        @Synchronized
+        fun create(context: Context): NetworkSourceController = instance ?: NetworkSourceController(
+            context.applicationContext, listOf(
+                com.soundlayer.resolver.YtDlpResolver(context.applicationContext),
+                WikimediaCommonsResolver,
+                com.soundlayer.resolver.HttpsAudioSourceResolver,
+            ),
+        ).also { instance = it }
+    }
 }

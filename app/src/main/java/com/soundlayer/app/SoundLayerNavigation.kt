@@ -3,49 +3,71 @@ package com.soundlayer.app
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-private enum class Page { Home, Settings, Entries, About, Licenses }
+private enum class Page { Home, Downloads, Tasks, History, Settings, Entries, About, Licenses }
 
 @Composable
 internal fun SoundLayerNavigation(
     cache: AudioCacheManager,
+    library: AudioLibrary,
+    manager: AudioDownloadManager,
+    engine: MixerEngine?,
     theme: AppTheme,
     onThemeChanged: (AppTheme) -> Unit,
     openLink: (String) -> Unit,
-    home: @Composable (() -> Unit) -> Unit,
+    home: @Composable (AudioLibraryState, () -> Unit, (String) -> Unit) -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(Page.Home) }
+    var focusedTask by rememberSaveable { mutableStateOf<String?>(null) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val screenState = rememberSaveableStateHolder()
     val drawerVisible = drawer.isOpen || drawer.targetValue == DrawerValue.Open
+    val audio by library.state.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    LaunchedEffect(manager, context) {
+        manager.messages.collectLatest { snackbar.showSnackbar(context.getString(it)) }
+    }
 
     fun openDrawer() {
         if (drawer.targetValue == DrawerValue.Closed) scope.launch { drawer.open() }
@@ -56,12 +78,18 @@ internal fun SoundLayerNavigation(
         scope.launch { drawer.close() }
     }
 
+    fun openTask(key: String) {
+        focusedTask = key
+        navigate(Page.Tasks)
+    }
+
     fun back() {
         if (drawerVisible) {
             scope.launch { drawer.close() }
         } else {
             page = when (page) {
-                Page.Home, Page.Settings -> Page.Home
+                Page.Home, Page.Downloads, Page.History, Page.Settings -> Page.Home
+                Page.Tasks -> Page.Downloads
                 Page.About, Page.Entries -> Page.Settings
                 Page.Licenses -> Page.About
             }
@@ -101,24 +129,46 @@ internal fun SoundLayerNavigation(
         drawerContent = {
             ModalDrawerSheet {
                 Column(Modifier.fillMaxHeight().padding(horizontal = 12.dp, vertical = 12.dp)) {
+                    Text(stringResource(R.string.app_name), Modifier.padding(16.dp),
+                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
                     DrawerDestination(R.string.home, R.drawable.ic_home, page == Page.Home) { navigate(Page.Home) }
+                    DrawerDestination(R.string.downloads, R.drawable.ic_download,
+                        page == Page.Downloads || page == Page.Tasks) { navigate(Page.Downloads) }
+                    DrawerDestination(R.string.history, R.drawable.ic_history, page == Page.History) { navigate(Page.History) }
                     Spacer(Modifier.weight(1f))
                     HorizontalDivider()
-                    DrawerDestination(R.string.settings, R.drawable.ic_settings, page != Page.Home) {
+                    DrawerDestination(R.string.settings, R.drawable.ic_settings,
+                        page in setOf(Page.Settings, Page.Entries, Page.About, Page.Licenses)) {
                         navigate(Page.Settings)
                     }
                 }
             }
         },
     ) {
-        screenState.SaveableStateProvider(page.name) {
-            when (page) {
-                Page.Home -> home(::openDrawer)
-                Page.Settings -> CacheSettingsPage(cache, theme, onThemeChanged, ::back, { page = Page.Entries }, { page = Page.About })
-                Page.Entries -> CacheEntriesPage(cache, ::back)
-                Page.About -> AboutPage(::back, openLink) { page = Page.Licenses }
-                Page.Licenses -> LicensesPage(::back, openLink)
+        Box(Modifier.fillMaxSize()) {
+            screenState.SaveableStateProvider(page.name) {
+                when (page) {
+                    Page.Home -> home(audio, ::openDrawer, ::openTask)
+                    Page.Downloads -> DownloadsPage(audio, engine, manager, ::openDrawer) {
+                        focusedTask = null
+                        navigate(Page.Tasks)
+                    }
+                    Page.Tasks -> DownloadTasksPage(audio, manager, focusedTask, ::back)
+                    Page.History -> HistoryPage(audio, cache, library, manager, engine, ::openDrawer, ::openTask)
+                    Page.Settings -> CacheSettingsPage(cache, audio.bytes, theme, onThemeChanged, ::back,
+                        { page = Page.Entries }, { page = Page.About })
+                    Page.Entries -> CacheEntriesPage(cache, ::back)
+                    Page.About -> AboutPage(::back, openLink) { page = Page.Licenses }
+                    Page.Licenses -> LicensesPage(::back, openLink)
+                }
             }
+            val bottom = when (page) {
+                Page.Home -> 144.dp
+                Page.Downloads -> 110.dp
+                else -> 0.dp
+            }
+            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = bottom))
         }
     }
 }

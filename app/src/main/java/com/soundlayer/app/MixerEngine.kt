@@ -16,6 +16,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import com.soundlayer.resolver.parseHttpsUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,6 +38,8 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
         .build()
     private val store = MixerSourceStore(context)
+    private val library = AudioLibrary.get(context)
+    private val cache = AudioCacheManager.get(context)
     private val initial = store.load()
     private val mutableState = MutableStateFlow(MixerState(initial.map { TrackState(it) }))
     val state = mutableState.asStateFlow()
@@ -45,16 +48,76 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
     private val networkPlayers = mutableMapOf<Long, NetworkAudioPlayer>()
     private val observers = mutableMapOf<Long, Job>()
     private val resolutions = mutableMapOf<Long, Job>()
+    private val pendingImports = mutableSetOf<Long>()
+    private val announceImports = mutableSetOf<Long>()
     private var focusRequest: AudioFocusRequest? = null
 
     fun addDocument(name: String, uri: Uri) {
         add(TrackConfig(nextId++, name, TrackSource.Document(uri), 0.25f))
     }
 
-    fun addNetwork(link: String) {
+    fun addNetwork(link: String, preferredKey: String? = null, notify: Boolean = false) {
         val id = nextId++
-        add(TrackConfig(id, context.getString(R.string.network_audio), TrackSource.Network(link), 0.55f))
-        resolve(id, link)
+        add(TrackConfig(id, context.getString(R.string.network_audio), TrackSource.Network(link, preferredKey), 0.55f))
+        pendingImports.add(id)
+        if (notify) announceImports.add(id)
+        resolve(id, link, preferredKey)
+    }
+
+    fun addFromHistory(source: LibrarySource) = addNetwork(source.link, source.key, notify = true)
+
+    fun addDownloaded(audio: DownloadedAudio): Boolean {
+        val stream = library.stream(audio) ?: return false
+        val source = audio.source
+        val id = nextId++
+        add(TrackConfig(id, source.name, TrackSource.Network(source.link, source.key), 0.55f))
+        pendingImports.add(id)
+        val player = newNetworkPlayer()
+        player.load(stream)
+        attachNetwork(id, player)
+        return true
+    }
+
+    fun downloadSource(track: TrackState): LibrarySource? {
+        val source = track.config.source as? TrackSource.Network ?: return null
+        val stream = networkPlayers[track.id]?.stream
+        val original = parseHttpsUri(source.link) ?: return null
+        val key = stream?.cacheKey ?: source.preferredKey ?: cache.keyFor(original) ?: return null
+        return LibrarySource(key, source.link, track.config.defaultName,
+            track.network?.metadata?.artist?.toString() ?: stream?.source?.artist, track.network?.durationMs ?: 0)
+    }
+
+    fun downloadTrack(id: Long) {
+        val current = track(id) ?: return
+        val network = current.config.source as? TrackSource.Network ?: return
+        val downloads = AudioDownloadManager.get(context)
+        downloadSource(current)?.let { downloads.enqueue(it); return }
+        scope.launch {
+            val result = sources.resolve(network.link, network.preferredKey)
+            val stream = result.stream
+            if (stream == null) {
+                downloads.feedback(result.error ?: R.string.network_invalid_link)
+                return@launch
+            }
+            downloads.enqueue(LibrarySource(stream.cacheKey, network.link,
+                stream.source.title ?: current.config.defaultName, stream.source.artist))
+        }
+    }
+
+    fun deleteDownloaded(audio: DownloadedAudio): Int {
+        val source = audio.source
+        val inUse = state.value.tracks.any { track ->
+            val channel = track.config.source as? TrackSource.Network ?: return@any false
+            val stream = networkPlayers[track.id]?.stream
+            stream?.let { it.localFile && it.cacheKey == source.key } == true ||
+                channel.preferredKey == source.key ||
+                (track.resolving && originalAudioLink(channel.link) == originalAudioLink(source.link))
+        }
+        return when {
+            inUse -> R.string.download_in_use
+            library.deleteDownload(source.key) -> R.string.download_deleted
+            else -> R.string.download_delete_error
+        }
     }
 
     private fun add(config: TrackConfig) {
@@ -92,6 +155,8 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
     fun removeTrack(id: Long) {
         val removed = track(id)?.config?.source ?: return
         resolutions.remove(id)?.cancel()
+        pendingImports.remove(id)
+        announceImports.remove(id)
         mutableState.value = state.value.copy(tracks = state.value.tracks.filterNot { it.id == id })
         observers.remove(id)?.cancel()
         networkPlayers.remove(id)?.release()
@@ -147,6 +212,7 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
             )
             resolutions.remove(id)?.cancel()
             update(id) { it.copy(config = updated, resolving = false, fallback = null, error = null) }
+            pendingImports.add(id)
             attachNetwork(id, candidate)
             adopted = true
             persist()
@@ -185,7 +251,7 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
                 player.play()
                 publishNetwork(id, player.state.value)
             } else if (!track.resolving) {
-                resolve(id, source.link)
+                resolve(id, source.link, source.preferredKey)
             }
         } else {
             val player = localPlayers[id] ?: createLocal(track.config)
@@ -200,19 +266,21 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
         if (reconcile) abandonFocusIfIdle()
     }
 
-    private fun resolve(id: Long, link: String) {
+    private fun resolve(id: Long, link: String, preferredKey: String?) {
         update(id) { it.copy(resolving = true, error = null, fallback = null) }
         resolutions[id] = scope.launch {
-            val result = sources.resolve(link)
+            val result = sources.resolve(link, preferredKey)
             resolutions.remove(id)
             val stream = result.stream
             if (stream == null) {
                 update(id) { it.copy(resolving = false, wantsPlayback = false, error = result.error,
                     fallback = result.fallback) }
                 abandonFocusIfIdle()
+                if (announceImports.remove(id)) AudioDownloadManager.get(context)
+                    .feedback(result.error ?: R.string.network_invalid_link)
                 return@launch
             }
-            stream.source.title?.takeIf { it.isNotBlank() }?.let { title ->
+            (stream.source.title?.takeIf { it.isNotBlank() } ?: cache.titleFor(stream.cacheKey))?.let { title ->
                 changeConfig(id) { it.copy(defaultName = title) }
             }
             val player = newNetworkPlayer()
@@ -251,6 +319,18 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
             )
         }
         if (config != current.config) persist()
+        if (audio.error == null && audio.hasStream && !audio.preparing && !audio.buffering && id in pendingImports) {
+            val source = track(id)?.let(::downloadSource)
+            if (source != null) {
+                pendingImports.remove(id)
+                library.recordImport(source)
+                if (announceImports.remove(id)) AudioDownloadManager.get(context)
+                    .feedback(R.string.download_added_to_mixer)
+            }
+        }
+        if (audio.error != null && announceImports.remove(id)) {
+            AudioDownloadManager.get(context).feedback(audio.error)
+        }
         abandonFocusIfIdle()
     }
 

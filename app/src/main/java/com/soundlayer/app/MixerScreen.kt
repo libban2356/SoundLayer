@@ -76,6 +76,9 @@ internal fun MixerScreen(
     onOpenMenu: () -> Unit,
     onAddLocal: () -> Unit,
     onOpenLink: (android.net.Uri) -> Unit,
+    library: AudioLibraryState,
+    downloads: AudioDownloadManager,
+    openTask: (String) -> Unit,
 ) {
     val list = rememberLazyListState()
     val reorder = remember(list, engine) { MixerReorderState(list, engine::moveTrack, engine::persist) }
@@ -87,6 +90,7 @@ internal fun MixerScreen(
     var menu by remember { mutableStateOf<Long?>(null) }
     var adding by remember { mutableStateOf(false) }
     var addNetwork by rememberSaveable { mutableStateOf(false) }
+    var pickDownload by rememberSaveable { mutableStateOf(false) }
     var settings by rememberSaveable { mutableStateOf<Long?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val message = state.message?.let { stringResource(it) }
@@ -125,6 +129,19 @@ internal fun MixerScreen(
                                 onSettings = { menu = null; settings = track.id },
                                 onDelete = { menu = null; engine.removeTrack(track.id) },
                                 onOpenLink = onOpenLink,
+                                downloadMenu = { close ->
+                                    val source = engine.downloadSource(track)
+                                    if (source != null) {
+                                        DownloadMenuItem(source, library, downloads, openTask, close)
+                                    } else {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.download_audio)) },
+                                            leadingIcon = { Icon(painterResource(R.drawable.ic_download), null) },
+                                            enabled = !track.resolving,
+                                            onClick = { close(); engine.downloadTrack(track.id) },
+                                        )
+                                    }
+                                },
                                 previousId = state.tracks.getOrNull(index - 1)?.id,
                                 nextId = state.tracks.getOrNull(index + 1)?.id,
                                 reorder = reorder,
@@ -167,6 +184,11 @@ internal fun MixerScreen(
                                 leadingIcon = { Icon(painterResource(R.drawable.ic_link), null) },
                                 onClick = { adding = false; addNetwork = true },
                             )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.downloaded_audio)) },
+                                leadingIcon = { Icon(painterResource(R.drawable.ic_download), null) },
+                                onClick = { adding = false; pickDownload = true },
+                            )
                         }
                     }
                 }
@@ -178,6 +200,7 @@ internal fun MixerScreen(
         engine.addNetwork(it)
         addNetwork = false
     }
+    if (pickDownload) DownloadPicker(library.downloads, engine, downloads) { pickDownload = false }
     state.tracks.firstOrNull { it.id == settings }?.let { track ->
         key(track.id) {
             TrackSettingsDialog(track.config, onDismiss = { settings = null }) { name, link ->
@@ -188,14 +211,20 @@ internal fun MixerScreen(
 }
 
 @Composable
-private fun MixerHeader(onOpenMenu: () -> Unit) {
+internal fun MixerHeader(
+    onOpenMenu: () -> Unit,
+    title: Int = R.string.mixer_title,
+    back: Boolean = false,
+    action: @Composable (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         IconButton(onClick = onOpenMenu) {
-            Icon(painterResource(R.drawable.ic_menu), stringResource(R.string.open_menu))
+            Icon(painterResource(if (back) R.drawable.ic_back else R.drawable.ic_menu),
+                stringResource(if (back) R.string.navigate_back else R.string.open_menu))
         }
         Image(
             painter = painterResource(R.drawable.ic_soundlayer),
@@ -209,11 +238,12 @@ private fun MixerHeader(onOpenMenu: () -> Unit) {
                 color = MaterialTheme.colorScheme.primary,
             )
             Text(
-                stringResource(R.string.mixer_title),
+                stringResource(title),
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.SemiBold,
             )
         }
+        action?.invoke()
     }
 }
 
@@ -230,6 +260,7 @@ private fun TrackCard(
     onSettings: () -> Unit,
     onDelete: () -> Unit,
     onOpenLink: (android.net.Uri) -> Unit,
+    downloadMenu: @Composable (() -> Unit) -> Unit,
     previousId: Long?,
     nextId: Long?,
     reorder: MixerReorderState,
@@ -261,6 +292,7 @@ private fun TrackCard(
                             leadingIcon = { Icon(painterResource(R.drawable.ic_settings), null) },
                             onClick = onSettings,
                         )
+                        if (menuOpen && config.source is TrackSource.Network) downloadMenu(onCloseMenu)
                         HorizontalDivider()
                         val error = MaterialTheme.colorScheme.error
                         DropdownMenuItem(

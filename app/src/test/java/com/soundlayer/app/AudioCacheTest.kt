@@ -12,6 +12,8 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
+import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
 import com.soundlayer.resolver.MediaCacheIdentity
 import com.soundlayer.resolver.ResolvedMediaSource
 import kotlinx.coroutines.runBlocking
@@ -41,6 +43,7 @@ import java.net.SocketException
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 @RunWith(RobolectricTestRunner::class)
@@ -56,6 +59,72 @@ class AudioCacheTest {
     private val identity = MediaCacheIdentity("YouTube", listOf("test-media", "140", "aac", "v1"))
     private val original = ResolvedMediaSource(firstUrl, title = "Test audio", cacheIdentity = identity)
     private val key = audioCacheKey(original)
+
+    @Test
+    fun offlineHlsRenditionProvidesAnAudioVariantAndPreservesParentVariables() {
+        val uri = Uri.parse("https://media.example/show/master.m3u8")
+        val text = """
+            #EXTM3U
+            #EXT-X-DEFINE:NAME="part",VALUE="edition"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=300000,CODECS="avc1.4d401e,mp4a.40.2",AUDIO="aud"
+            video.m3u8
+        """.trimIndent()
+        val original = HlsPlaylistParser().parse(uri, text.byteInputStream()) as HlsMultivariantPlaylist
+        val offline = offlineHlsPlaylist(original, 0)
+        assertEquals(listOf(Uri.parse("https://media.example/show/audio.m3u8")), offline.mediaPlaylistUrls)
+        assertEquals(offline.mediaPlaylistUrls.single(), offline.variants.single().url)
+        assertEquals("edition", offline.variableDefinitions["part"])
+    }
+
+    @Test
+    fun downloadReadsOnlyHolesAndDoesNotAddStreamingBytes() = runBlocking {
+        val bytes = ByteArray(600_000) { (it % 71).toByte() }
+        val upstream = RecordingUpstream(bytes)
+        val playback = cache.factory(key, false, upstream)
+        read(playback, firstUrl, 0, 100_000)
+        read(playback, firstUrl, 350_000, 50_000)
+        upstream.requests.clear()
+        val copy = read({ cache.downloadSource(key, upstream) }, firstUrl, 0)
+        assertArrayEquals(bytes, copy)
+        assertEquals(listOf(100_000L to 250_000L, 400_000L to C.LENGTH_UNSET.toLong()),
+            upstream.requests.map { it.position to it.length })
+        assertEquals(150_000L, cache.entries().single().bytes)
+    }
+
+    @Test
+    fun downloadLeaseKeepsAllCachedDataUntilTransferFinishes() = runBlocking {
+        val bytes = ByteArray(160_000) { (it % 61).toByte() }
+        val upstream = RecordingUpstream(bytes)
+        read(cache.factory(key, false, upstream), firstUrl, 0)
+        upstream.requests.clear()
+        cache.protectDownload(key) {
+            val removed = runBlocking { cache.remove() }
+            assertEquals(0L, removed.removedBytes)
+            assertTrue(removed.deferred)
+            assertArrayEquals(bytes, read({ cache.downloadSource(key, null) }, firstUrl, 0))
+            assertTrue(runBlocking { cache.usage().protected })
+        }
+        assertTrue(upstream.requests.isEmpty())
+        assertEquals(0L, cache.usage().bytes)
+    }
+
+    @Test
+    fun directAudioIndexRestoresCompleteEntryAndReflectsClear() = runBlocking {
+        val direct = Uri.parse("https://media.example/sample.wav?edition=one")
+        val input = ResolvedMediaSource(direct, title = "Direct audio", artist = "Example")
+        val directKey = audioCacheKey(input)
+        val bytes = ByteArray(130_000)
+        cache.remember(direct, input)
+        read(cache.factory(directKey, false, RecordingUpstream(bytes)), direct, 0)
+        cache.close()
+        cache = newCache()
+        assertEquals(directKey, cache.keyFor(direct))
+        assertEquals("Example", cache.cachedProvider(direct, false)?.source?.artist)
+        assertArrayEquals(bytes, read({ cache.downloadSource(directKey, null) }, direct, 0))
+        cache.remove(directKey)
+        assertNull(cache.cachedProvider(direct, false))
+    }
 
     @Before
     fun clearPreviousTestData(): Unit = runBlocking {
@@ -326,6 +395,7 @@ class AudioCacheTest {
     fun httpRangesAreBoundedToTheHoleAndServersReturning200StillSeek() = runBlocking {
         val bytes = ByteArray(10_000) { (it % 233).toByte() }
         val requests = CopyOnWriteArrayList<String>()
+        val etag = AtomicReference("\"original\"")
         val server = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
         val listener = thread(isDaemon = true) {
             while (!server.isClosed) {
@@ -349,6 +419,7 @@ class AudioCacheTest {
                     val headers = buildString {
                         append(if (useRange) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
                         if (useRange) append("Content-Range: bytes $start-$end/${bytes.size}\r\n")
+                        append("ETag: ${etag.get()}\r\n")
                         append("Content-Length: $size\r\nConnection: close\r\n\r\n")
                     }
                     val output = it.getOutputStream().buffered()
@@ -374,6 +445,11 @@ class AudioCacheTest {
             }
             assertEquals("bytes=4000-4999", requests.last())
             assertEquals(4, requests.size)
+
+            etag.set("\"replacement\"")
+            val changed = runCatching { read(ranged, rangeUri, 4_000, 1_000) }.exceptionOrNull()
+            assertTrue(generateSequence(changed) { it.cause }.any { it is CachedRepresentationChanged })
+            assertEquals("\"original\"", cache.etagFor(key))
         } finally {
             server.close()
             listener.join(2_000)

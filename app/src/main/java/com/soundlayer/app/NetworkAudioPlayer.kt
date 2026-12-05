@@ -14,6 +14,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
@@ -36,7 +37,6 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.exoplayer.upstream.ParsingLoadable
 import com.soundlayer.resolver.MediaAttribution
-import com.soundlayer.resolver.mediaUserAgent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +102,7 @@ internal class NetworkAudioPlayer(
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
     private var source: NetworkStream? = null
+    val stream get() = source
     private var awaitingReady = false
     private var resumePositionMs = 0L
     private var recovery: Job? = null
@@ -125,6 +126,11 @@ internal class NetworkAudioPlayer(
 
             override fun onPlayerError(error: PlaybackException) {
                 val stream = source ?: return
+                if (stream.localFile) {
+                    awaitingReady = false
+                    mutableState.value = state.value.copy(error = R.string.download_missing, waitingForNetwork = false)
+                    return
+                }
                 resumePositionMs = positionMs
                 val response = error.causes().filterIsInstance<InvalidResponseCodeException>()
                     .firstOrNull()?.responseCode
@@ -132,7 +138,7 @@ internal class NetworkAudioPlayer(
                 val refresh = stream.canRefresh && (stream.cachedOnly || response in expiredStatusCodes || response == 416)
                 val cacheError = error.causes().any { it is Cache.CacheException } ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
-                val changed = error.causes().any { it is CachedLengthChanged }
+                val changed = error.causes().any { it is CachedRepresentationChanged }
                 val malformed = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
                     error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
                 if ((changed || malformed) && !repairAttempted && !stream.cachedOnly && cache.hasNetwork) {
@@ -188,31 +194,37 @@ internal class NetworkAudioPlayer(
         source = stream
         awaitingReady = true
         val resolved = stream.source
-        val http = DefaultHttpDataSource.Factory()
-            .setUserAgent(resolved.requestHeaders["user-agent"] ?: mediaUserAgent)
-            .setConnectTimeoutMs(8_000)
-            .setReadTimeoutMs(8_000)
-            .setDefaultRequestProperties(resolved.requestHeaders)
+        val http = stream.httpFactory()
         if (BuildConfig.DEBUG) http.setTransferListener(RequestLog(stream.cacheKey.take(12)))
         val upstream = http.takeUnless { stream.cachedOnly }
-        val type = if (stream.cachedOnly) C.CONTENT_TYPE_OTHER else Util.inferContentType(resolved.uri)
+        val type = if (stream.cachedOnly || (stream.localFile && stream.adaptiveFile == null)) {
+            C.CONTENT_TYPE_OTHER
+        } else Util.inferContentType(resolved.uri)
+        val offline = stream.adaptiveFile?.let(AdaptiveAudioPlayback::factory)
+        val offlineHlsRendition = stream.streamKeys.singleOrNull()?.takeIf {
+            offline != null && type == C.CONTENT_TYPE_HLS && it.groupIndex == HlsMultivariantPlaylist.GROUP_INDEX_AUDIO
+        }?.streamIndex
         val item = MediaItem.Builder().setUri(resolved.uri)
+            .setStreamKeys(if (offlineHlsRendition == null) stream.streamKeys else emptyList())
             .setMediaMetadata(MediaMetadata.Builder().setTitle(resolved.title).setArtist(resolved.artist).build())
             .build()
         val policy = object : DefaultLoadErrorHandlingPolicy(2) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorInfo): Long {
-                if (loadErrorInfo.exception.causes().any { it is CachedLengthChanged }) return C.TIME_UNSET
+                if (loadErrorInfo.exception.causes().any { it is CachedRepresentationChanged }) return C.TIME_UNSET
                 val status = loadErrorInfo.exception.causes()
                     .filterIsInstance<InvalidResponseCodeException>().firstOrNull()?.responseCode
                 return if (status in expiredStatusCodes || status == 416 || status == 429) C.TIME_UNSET
                 else super.getRetryDelayMsFor(loadErrorInfo)
             }
         }
-        val data = if (bypassCache) http else cache.factory(
-            stream.cacheKey, type in setOf(C.CONTENT_TYPE_HLS, C.CONTENT_TYPE_DASH), upstream,
-        )
-        val useCache = !bypassCache
-        val manifest = DataSource.Factory {
+        val data = when {
+            offline != null -> offline
+            stream.localFile -> DataSource.Factory { FileDataSource() }
+            bypassCache -> http
+            else -> cache.factory(stream.cacheKey, type in setOf(C.CONTENT_TYPE_HLS, C.CONTENT_TYPE_DASH), upstream)
+        }
+        val useCache = !bypassCache && offline == null
+        val manifest = offline ?: DataSource.Factory {
             if (useCache) cache.manifestSource(stream.cacheKey, http) else http.createDataSource()
         }
         val mediaSource = when (type) {
@@ -220,9 +232,9 @@ internal class NetworkAudioPlayer(
                 when (dataType) {
                     C.DATA_TYPE_MEDIA -> data.createDataSource()
                     C.DATA_TYPE_MANIFEST -> manifest.createDataSource()
-                    else -> http.createDataSource()
+                    else -> offline?.createDataSource() ?: http.createDataSource()
                 }
-            }).setPlaylistParserFactory(hlsPlaylistParsers(stream.cacheKey.takeIf { useCache }))
+            }).setPlaylistParserFactory(hlsPlaylistParsers(stream.cacheKey.takeIf { useCache }, offlineHlsRendition))
                 .setLoadErrorHandlingPolicy(policy).createMediaSource(item)
             C.CONTENT_TYPE_DASH -> DashMediaSource.Factory(DefaultDashChunkSource.Factory(data), manifest)
                 .setManifestParser(cacheManifest(stream.cacheKey.takeIf { useCache }, DashManifestParser()) { !it.dynamic })
@@ -237,7 +249,7 @@ internal class NetworkAudioPlayer(
         publish()
     }
 
-    private fun hlsPlaylistParsers(key: String?): HlsPlaylistParserFactory =
+    private fun hlsPlaylistParsers(key: String?, offlineRendition: Int?): HlsPlaylistParserFactory =
         object : HlsPlaylistParserFactory {
             private val delegate = DefaultHlsPlaylistParserFactory()
 
@@ -245,7 +257,14 @@ internal class NetworkAudioPlayer(
                 it is HlsMultivariantPlaylist || (it is HlsMediaPlaylist && it.hasEndTag)
             }
 
-            override fun createPlaylistParser() = cachePlaylist(delegate.createPlaylistParser())
+            override fun createPlaylistParser(): ParsingLoadable.Parser<HlsPlaylist> {
+                val parser = cachePlaylist(delegate.createPlaylistParser())
+                if (offlineRendition == null) return parser
+                return ParsingLoadable.Parser { uri, input ->
+                    val playlist = parser.parse(uri, input)
+                    if (playlist is HlsMultivariantPlaylist) offlineHlsPlaylist(playlist, offlineRendition) else playlist
+                }
+            }
 
             override fun createPlaylistParser(
                 multivariantPlaylist: HlsMultivariantPlaylist,
@@ -435,9 +454,20 @@ internal class NetworkAudioPlayer(
 
 private fun Throwable.causes(): Sequence<Throwable> = generateSequence(this) { it.cause }
 
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun offlineHlsPlaylist(playlist: HlsMultivariantPlaylist, rendition: Int): HlsMultivariantPlaylist {
+    val audio = playlist.audios.getOrNull(rendition)
+    val uri = audio?.url ?: throw java.io.IOException("Offline HLS audio rendition is missing")
+    // Media3 starts HLS playback from a variant. Keep the selected audio playlist and parent variables.
+    val variant = HlsMultivariantPlaylist.Variant(uri, audio.format, null, null, null, null)
+    return HlsMultivariantPlaylist(playlist.baseUri, playlist.tags, listOf(variant), emptyList(), emptyList(),
+        emptyList(), emptyList(), null, emptyList(), playlist.hasIndependentSegments, playlist.variableDefinitions,
+        emptyList())
+}
+
 /** Debug-only request counters. Never log media URLs, request headers or tokens. */
 @androidx.annotation.OptIn(UnstableApi::class)
-private class RequestLog(private val key: String) : TransferListener {
+internal class RequestLog(private val key: String) : TransferListener {
     private val bytes = ConcurrentHashMap<DataSource, Long>()
 
     override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
