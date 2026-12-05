@@ -18,7 +18,9 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
+    testOptions.unitTests.isIncludeAndroidResources = true
 
     androidResources {
         noCompress += "wav"
@@ -46,4 +48,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel:2.9.0")
     implementation("androidx.media3:media3-exoplayer:1.7.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.7.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.7.1")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

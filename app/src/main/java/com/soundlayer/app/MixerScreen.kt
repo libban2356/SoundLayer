@@ -28,6 +28,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,7 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
-private val MixerColors = darkColorScheme(
+internal val MixerColors = darkColorScheme(
     background = Color(0xFF131615),
     onBackground = Color(0xFFF1F5F1),
     surface = Color(0xFF131615),
@@ -62,66 +64,65 @@ private val MixerColors = darkColorScheme(
 )
 
 @Composable
-fun MixerScreen(
+internal fun MixerScreen(
     state: MixerState,
+    onOpenMenu: () -> Unit,
     networkContent: @Composable (Modifier) -> Unit,
     onAdd: () -> Unit,
     onPlayPause: () -> Unit,
     onVolumeChange: (Long, Float) -> Unit,
     onRemove: (Long) -> Unit,
 ) {
-    MaterialTheme(colorScheme = MixerColors) {
-        Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { insets ->
-            Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
-                Column(
-                    modifier = Modifier.widthIn(max = 640.dp).fillMaxSize()
-                        .imePadding().padding(horizontal = 20.dp),
+    Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { insets ->
+        Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
+            Column(
+                modifier = Modifier.widthIn(max = 640.dp).fillMaxSize()
+                    .imePadding().padding(horizontal = 20.dp),
+            ) {
+                MixerHeader(onOpenMenu)
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    MixerHeader()
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                        contentPadding = PaddingValues(vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        item(key = "network") { networkContent(Modifier.fillMaxWidth()) }
-                        if (state.tracks.isEmpty()) {
-                            item {
-                                Text(
-                                    stringResource(R.string.empty_mixer),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        items(state.tracks, key = { it.id }) { track ->
-                            TrackCard(
-                                track,
-                                onVolumeChange = { onVolumeChange(track.id, it) },
-                                onRemove = { onRemove(track.id) },
+                    item(key = "network") { networkContent(Modifier.fillMaxWidth()) }
+                    if (state.tracks.isEmpty()) {
+                        item {
+                            Text(
+                                stringResource(R.string.empty_mixer),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Column(
-                        modifier = Modifier.padding(top = 10.dp, bottom = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    items(state.tracks, key = { it.id }) { track ->
+                        TrackCard(
+                            track,
+                            onVolumeChange = { onVolumeChange(track.id, it) },
+                            onRemove = { onRemove(track.id) },
+                        )
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Column(
+                    modifier = Modifier.padding(top = 10.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    state.message?.let { ErrorText(stringResource(it)) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        state.message?.let { ErrorText(stringResource(it)) }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        OutlinedButton(onClick = onAdd, modifier = Modifier.weight(1.5f).heightIn(min = 48.dp)) {
+                            Text(stringResource(R.string.add_track))
+                        }
+                        Button(
+                            onClick = onPlayPause,
+                            enabled = state.canPlay,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         ) {
-                            OutlinedButton(onClick = onAdd, modifier = Modifier.weight(1.5f).heightIn(min = 48.dp)) {
-                                Text(stringResource(R.string.add_track))
-                            }
-                            Button(
-                                onClick = onPlayPause,
-                                enabled = state.canPlay,
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            ) {
-                                val label = if (state.wantsPlayback) R.string.pause_mix else R.string.play_mix
-                                Text(stringResource(label))
-                            }
+                            val label = if (state.wantsPlayback) R.string.pause_mix else R.string.play_mix
+                            Text(stringResource(label))
                         }
                     }
                 }
@@ -131,18 +132,21 @@ fun MixerScreen(
 }
 
 @Composable
-private fun MixerHeader() {
+private fun MixerHeader(onOpenMenu: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        IconButton(onClick = onOpenMenu) {
+            Icon(painterResource(R.drawable.ic_menu), stringResource(R.string.open_menu))
+        }
         Image(
             painter = painterResource(R.drawable.ic_soundlayer),
             contentDescription = null,
             modifier = Modifier.size(42.dp).clip(RoundedCornerShape(12.dp)),
         )
-        Column {
+        Column(Modifier.weight(1f)) {
             Text(
                 stringResource(R.string.app_name),
                 style = MaterialTheme.typography.labelLarge,

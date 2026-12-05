@@ -45,6 +45,7 @@ class MixerPlaybackService : Service() {
         sources = NetworkSourceController(
             this, listOf(YtDlpResolver(this), WikimediaCommonsResolver, HttpsAudioSourceResolver), engine.network::load,
         )
+        engine.network.refreshSource = sources::refresh
         engine.addTrack(getString(R.string.rain), TrackSource.Sample(R.raw.rain))
         engine.addTrack(getString(R.string.brown_noise), TrackSource.Sample(R.raw.brown_noise))
         notifications = getSystemService(NotificationManager::class.java)

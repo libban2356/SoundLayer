@@ -33,11 +33,22 @@ internal data class SourceSelection(
 
 internal data class PlatformLink(val original: Uri, val platform: VideoPlatform)
 
+internal data class NetworkStream(
+    val original: Uri,
+    val source: ResolvedMediaSource,
+    val cacheKey: String = audioCacheKey(source),
+    val cachedOnly: Boolean = false,
+) {
+    val canRefresh: Boolean
+        get() = VideoPlatform.fromHost(original.normalizedHost()) != null || source.attribution != null
+}
+
 internal class NetworkSourceController(
     context: Context,
     private val resolvers: List<MediaSourceResolver>,
-    private val onResolved: (ResolvedMediaSource, Boolean) -> Unit,
+    private val onResolved: (NetworkStream, Boolean) -> Unit,
 ) {
+    private val cache = AudioCacheManager.get(context)
     private val preferences = context.getSharedPreferences("network_audio", Context.MODE_PRIVATE)
     private val mutableDraft = MutableStateFlow(preferences.getString("source_url", null)
         ?: preferences.getString("video_url", "").orEmpty())
@@ -62,16 +73,24 @@ internal class NetworkSourceController(
         val platformLink = VideoPlatform.fromHost(original.normalizedHost())?.let { PlatformLink(original, it) }
         mutableSelection.value = SourceSelection(resolving = true)
         resolveJob = scope.launch {
-            val result = withTimeoutOrNull(if (platformLink == null) 15_000 else 45_000) {
-                withContext(Dispatchers.IO) { findSource(original) }
-            } ?: MediaSourceResolution.Unavailable(Reason.Timeout)
-            when (result) {
-                is MediaSourceResolution.Ready -> {
-                    if (platformLink != null || result.source.attribution != null) rememberOriginal(original)
-                    onResolved(result.source, loadedOriginal == original)
-                    loadedOriginal = original
-                    mutableSelection.value = SourceSelection()
+            val offline = !cache.hasNetwork
+            val earlyCache = if (offline) withContext(Dispatchers.IO) { cache.cachedProvider(original, true) } else null
+            val result = if (earlyCache == null) resolveOriginal(original) else null
+            val stream = earlyCache ?: when (result) {
+                is MediaSourceResolution.Ready -> NetworkStream(original, result.source)
+                else -> withContext(Dispatchers.IO) { cache.cachedProvider(original, offline) }
+            }
+            if (stream != null) {
+                if (!stream.cachedOnly) cache.remember(original, stream.source)
+                if (platformLink != null || stream.source.attribution != null || original.encodedQuery == null) {
+                    rememberOriginal(original)
                 }
+                onResolved(stream, loadedOriginal == original)
+                loadedOriginal = original
+                mutableSelection.value = SourceSelection()
+                return@launch
+            }
+            when (result) {
                 is MediaSourceResolution.Unavailable -> {
                     mutableSelection.value = SourceSelection(fallback = platformLink, error = result.reason.message)
                 }
@@ -80,8 +99,23 @@ internal class NetworkSourceController(
                     val error = if (platformLink == null) R.string.network_invalid_link else null
                     mutableSelection.value = SourceSelection(fallback = platformLink, error = error)
                 }
+                else -> Unit
             }
         }
+    }
+
+    suspend fun refresh(stream: NetworkStream): NetworkStream? {
+        if (!stream.canRefresh) return null
+        val result = resolveOriginal(stream.original) as? MediaSourceResolution.Ready ?: return null
+        cache.remember(stream.original, result.source)
+        return NetworkStream(stream.original, result.source)
+    }
+
+    private suspend fun resolveOriginal(original: Uri): MediaSourceResolution {
+        val platform = VideoPlatform.fromHost(original.normalizedHost())
+        return withTimeoutOrNull(if (platform == null) 15_000 else 45_000) {
+            withContext(Dispatchers.IO) { findSource(original) }
+        } ?: MediaSourceResolution.Unavailable(Reason.Timeout)
     }
 
     fun clear() {

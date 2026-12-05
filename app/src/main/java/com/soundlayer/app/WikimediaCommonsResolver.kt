@@ -4,6 +4,7 @@ import android.net.Uri
 import android.text.Html
 import androidx.core.net.toUri
 import com.soundlayer.resolver.MediaAttribution
+import com.soundlayer.resolver.MediaCacheIdentity
 import com.soundlayer.resolver.MediaSourceResolution
 import com.soundlayer.resolver.MediaSourceResolution.Reason
 import com.soundlayer.resolver.MediaSourceResolver
@@ -34,7 +35,7 @@ internal object WikimediaCommonsResolver : MediaSourceResolver {
             .appendQueryParameter("redirects", "1")
             .appendQueryParameter("titles", title)
             .appendQueryParameter("prop", "imageinfo")
-            .appendQueryParameter("iiprop", "url|mediatype|extmetadata")
+            .appendQueryParameter("iiprop", "url|mediatype|extmetadata|sha1")
             .appendQueryParameter("iiextmetadatafilter", "ObjectName|Artist|LicenseShortName")
             .build()
         val connection = URL(request.toString()).openConnection() as HttpURLConnection
@@ -64,6 +65,9 @@ internal object WikimediaCommonsResolver : MediaSourceResolver {
                 title = metadata.text("ObjectName") ?: page.optString("title").substringAfter(':').substringBeforeLast('.'),
                 artist = metadata.text("Artist"),
                 attribution = MediaAttribution(original, license),
+                cacheIdentity = file.optString("sha1").takeIf { it.isNotBlank() }?.let {
+                    MediaCacheIdentity("commons", listOf(stream.toString(), it))
+                },
             ))
         } catch (_: SocketTimeoutException) {
             return MediaSourceResolution.Unavailable(Reason.Timeout)

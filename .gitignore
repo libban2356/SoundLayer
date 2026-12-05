@@ -28,5 +28,6 @@ keystore.properties
 .env.*
 !.env.example
 
-# 本地工程说明
-/agent.md
+# 本地项目指引
+/AGENTS.md
+/dev_logs/

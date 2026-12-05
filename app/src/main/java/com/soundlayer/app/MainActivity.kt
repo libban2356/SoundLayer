@@ -7,11 +7,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -25,33 +25,36 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-        )
+        enableEdgeToEdge()
         volumeControlStream = AudioManager.STREAM_MUSIC
         setContent {
             val playback by mixer.service.collectAsStateWithLifecycle()
-            playback?.let { service ->
-                val engine = service.engine
-                val state by engine.state.collectAsStateWithLifecycle()
-                MixerScreen(
-                    state = state,
-                    networkContent = {
-                        NetworkAudioCard(
-                            sources = service.sources,
-                            network = engine.network,
-                            onOpenLink = ::openPlatformLink,
-                            onPlay = engine::playNetwork,
-                            onSeek = service::seekNetwork,
-                            modifier = it,
-                        )
-                    },
-                    onAdd = ::openAudioPicker,
-                    onPlayPause = { if (state.wantsPlayback) engine.pause() else engine.play() },
-                    onVolumeChange = engine::setVolume,
-                    onRemove = engine::removeTrack,
-                )
+            SoundLayerNavigation(
+                cache = AudioCacheManager.get(applicationContext),
+                openLink = { openPlatformLink(it.toUri()) },
+            ) { openMenu ->
+                playback?.let { service ->
+                    val engine = service.engine
+                    val state by engine.state.collectAsStateWithLifecycle()
+                    MixerScreen(
+                        state = state,
+                        onOpenMenu = openMenu,
+                        networkContent = {
+                            NetworkAudioCard(
+                                sources = service.sources,
+                                network = engine.network,
+                                onOpenLink = ::openPlatformLink,
+                                onPlay = engine::playNetwork,
+                                onSeek = service::seekNetwork,
+                                modifier = it,
+                            )
+                        },
+                        onAdd = ::openAudioPicker,
+                        onPlayPause = { if (state.wantsPlayback) engine.pause() else engine.play() },
+                        onVolumeChange = engine::setVolume,
+                        onRemove = engine::removeTrack,
+                    )
+                }
             }
         }
     }

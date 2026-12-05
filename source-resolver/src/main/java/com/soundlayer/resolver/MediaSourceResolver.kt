@@ -17,14 +17,18 @@ sealed interface MediaSourceResolution {
     enum class Reason { Connection, Timeout, RateLimited, NoAudio, Runtime, Unavailable }
 }
 
-/** A selected progressive HTTPS audio stream. Headers must contain no credentials or signed URLs. */
+/** A selected HTTPS audio stream. Headers must contain no credentials or signed URLs. */
 data class ResolvedMediaSource(
     val uri: Uri,
     val title: String? = null,
     val artist: String? = null,
     val requestHeaders: Map<String, String> = emptyMap(),
     val attribution: MediaAttribution? = null,
+    val cacheIdentity: MediaCacheIdentity? = null,
 )
+
+/** Stable components of the selected byte representation, in provider-defined order. */
+data class MediaCacheIdentity(val provider: String, val components: List<String>)
 
 data class MediaAttribution(val page: Uri, val license: String)
 

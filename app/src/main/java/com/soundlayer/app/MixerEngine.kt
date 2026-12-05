@@ -54,7 +54,7 @@ class MixerEngine(private val context: Context) {
     private var nextId = 0L
     private var focusRequest: AudioFocusRequest? = null
     private var foreground = true
-    val network = NetworkAudioPlayer(
+    internal val network = NetworkAudioPlayer(
         context, attributes, ::networkStopped, ::pauseAll,
     )
 
@@ -131,7 +131,7 @@ class MixerEngine(private val context: Context) {
 
     fun playNetwork() {
         val source = network.state.value
-        if (!source.hasStream || source.preparing || source.error != null || !requestFocus()) return
+        if (!source.hasStream || source.preparing || !requestFocus()) return
         network.play()
     }
 

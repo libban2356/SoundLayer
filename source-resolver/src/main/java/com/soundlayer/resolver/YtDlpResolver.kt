@@ -42,7 +42,7 @@ class YtDlpResolver(context: Context) : MediaSourceResolver {
                 .addOption("--dump-single-json")
             try {
                 val response = YoutubeDL.execute(request, UUID.randomUUID().toString(), redirectErrorStream = false)
-                readSource(JSONObject(response.out))
+                readSource(JSONObject(response.out), platform)
             } catch (error: YoutubeDLException) {
                 val message = error.message.orEmpty().lowercase(Locale.ROOT)
                 val reason = when {
@@ -77,7 +77,7 @@ class YtDlpResolver(context: Context) : MediaSourceResolver {
         }
     }
 
-    private fun readSource(info: JSONObject): MediaSourceResolution {
+    private fun readSource(info: JSONObject, platform: VideoPlatform): MediaSourceResolution {
         val uri = parseHttpsUri(info.text("url").orEmpty())
         if (uri == null || info.optString("protocol") != "https" || info.optString("vcodec") != "none" ||
             info.text("acodec") in setOf(null, "none") || info.optBoolean("has_drm") ||
@@ -99,7 +99,27 @@ class YtDlpResolver(context: Context) : MediaSourceResolver {
             title = info.text("title"),
             artist = info.text("artist") ?: info.text("uploader") ?: info.text("channel"),
             requestHeaders = requestHeaders,
+            cacheIdentity = cacheIdentity(info, uri, platform),
         ))
+    }
+
+    private fun cacheIdentity(info: JSONObject, uri: Uri, platform: VideoPlatform): MediaCacheIdentity? {
+        val id = info.text("id") ?: return null
+        val format = info.text("format_id") ?: return null
+        val representation = listOf("ext", "acodec", "abr", "asr", "audio_channels", "language")
+            .map { info.optString(it) }
+        val version = when (platform) {
+            VideoPlatform.YouTube -> listOf(
+                uri.getQueryParameter("lmt").orEmpty(),
+                (uri.getQueryParameter("clen") ?: info.optString("filesize")),
+                uri.getQueryParameter("xtags").orEmpty(),
+            )
+            VideoPlatform.Bilibili -> listOf(
+                uri.lastPathSegment.orEmpty(), // DASH audio filename contains the CID and representation.
+                info.optString("filesize"),
+            )
+        }
+        return MediaCacheIdentity(platform.name, listOf(id, format) + representation + version)
     }
 
     private fun JSONObject.text(key: String): String? = (opt(key) as? String)?.takeIf { it.isNotBlank() }
