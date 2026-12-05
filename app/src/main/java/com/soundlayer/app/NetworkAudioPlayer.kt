@@ -188,7 +188,11 @@ internal class NetworkAudioPlayer(
         })
     }
 
-    fun load(stream: NetworkStream) = prepare(stream, 0L)
+    fun load(stream: NetworkStream) = prepare(stream, stream.link?.startMs ?: 0L)
+
+    fun updateLink(stream: NetworkStream) {
+        source = source?.copy(original = stream.original, link = stream.link)
+    }
 
     private fun prepare(stream: NetworkStream, position: Long) {
         source = stream

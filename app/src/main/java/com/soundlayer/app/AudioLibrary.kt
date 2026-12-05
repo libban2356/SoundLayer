@@ -9,6 +9,8 @@ import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.media3.common.StreamKey
 import com.soundlayer.resolver.ResolvedMediaSource
+import com.soundlayer.resolver.NormalizedSource
+import com.soundlayer.resolver.UrlNormalizer
 import com.soundlayer.resolver.parseHttpsUri
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,7 +25,11 @@ internal data class LibrarySource(
     val name: String,
     val artist: String? = null,
     val durationMs: Long = 0,
+    val sourceId: String? = null,
 )
+
+private fun LibrarySource.videoId(): String? = sourceId ?: UrlNormalizer.parse(link)
+    ?.takeIf { it.platform != null && !it.shortLink }?.sourceId
 
 internal data class DownloadedAudio(
     val source: LibrarySource,
@@ -87,16 +93,21 @@ internal class AudioLibrary(context: Context) {
     fun file(key: String) = File(directory, "$key.audio")
     fun partial(key: String) = File(directory, "$key.part")
 
-    fun stream(audio: DownloadedAudio, original: Uri = audio.source.link.toUri()): NetworkStream? {
+    fun stream(
+        audio: DownloadedAudio,
+        original: Uri = UrlNormalizer.parse(audio.source.link)?.inputUrl?.toUri() ?: audio.source.link.toUri(),
+    ): NetworkStream? {
         val source = audio.source
         val file = file(source.key)
         if (!valid(audio)) {
             invalidate(source.key)
             return null
         }
-        val uri = if (audio.adaptive) source.link.toUri() else Uri.fromFile(file)
+        val link = UrlNormalizer.parse(source.link)
+        val uri = if (audio.adaptive) (link?.normalizedUrl ?: source.link).toUri() else Uri.fromFile(file)
         return NetworkStream(original, ResolvedMediaSource(uri, source.name, source.artist),
-            source.key, localFile = true, adaptiveFile = file.takeIf { audio.adaptive }, streamKeys = audio.streamKeys)
+            source.key, localFile = true, adaptiveFile = file.takeIf { audio.adaptive }, streamKeys = audio.streamKeys,
+            link = link)
     }
 
     @Synchronized
@@ -104,21 +115,33 @@ internal class AudioLibrary(context: Context) {
         val state = state.value
         val link = originalAudioLink(original.toString())
         val record = state.downloads.firstOrNull {
-            if (key != null) it.source.key == key else originalAudioLink(it.source.link) == link
+            if (key != null) it.source.key == key else link != null && originalAudioLink(it.source.link) == link
         } ?: return null
         return stream(record, original)
     }
 
     @Synchronized
+    fun downloaded(original: Uri, link: NormalizedSource, keys: Set<String>): NetworkStream? {
+        val matches = state.value.downloads.filter {
+            it.source.key in keys || it.source.videoId() == link.sourceId
+        }.filter(::valid)
+        return matches.singleOrNull()?.let { stream(it, original) }
+    }
+
+    @Synchronized
     fun recordImport(source: LibrarySource) {
         val state = state.value
-        val previous = state.history.firstOrNull { it.source.key == source.key }?.source
+        val id = source.videoId()
+        fun matches(record: ImportRecord) = record.source.key == source.key ||
+            (id != null && record.source.videoId() == id)
+        val previous = state.history.firstOrNull(::matches)?.source
         val updated = source.copy(
             artist = source.artist ?: previous?.artist,
             durationMs = source.durationMs.takeIf { it > 0 } ?: previous?.durationMs ?: 0,
+            sourceId = source.sourceId ?: previous?.sourceId,
         )
         save(state.copy(history = listOf(ImportRecord(updated, System.currentTimeMillis())) +
-            state.history.filterNot { it.source.key == source.key }))
+            state.history.filterNot(::matches)))
     }
 
     @Synchronized
@@ -246,9 +269,12 @@ internal class AudioLibrary(context: Context) {
                 val entry = data.optJSONObject(index) ?: return@mapNotNull null
                 val key = entry.optString("key")
                 val link = entry.optString("link")
-                if (!key.matches(Regex("[0-9a-f]{64}")) || originalAudioLink(link) == null) return@mapNotNull null
+                if (!key.matches(Regex("[0-9a-f]{64}")) ||
+                    (originalAudioLink(link) == null && UrlNormalizer.parse(link) == null)
+                ) return@mapNotNull null
                 decode(entry, LibrarySource(key, link, entry.optString("name"),
-                    entry.optString("artist").ifBlank { null }, entry.optLong("duration")))
+                    entry.optString("artist").ifBlank { null }, entry.optLong("duration"),
+                    entry.optString("sourceId").ifBlank { null }))
             }
         }
         return AudioLibraryState(
@@ -267,12 +293,14 @@ internal class AudioLibrary(context: Context) {
                     problem = DownloadProblem.entries.firstOrNull { it.name == entry.optString("problem") },
                     validator = entry.optString("validator").ifBlank { null }, bypassCache = entry.optBoolean("bypassCache"))
             },
-            history = entries("history") { entry, source -> ImportRecord(source, entry.optLong("imported")) },
+            history = entries("history") { entry, source -> ImportRecord(source, entry.optLong("imported")) }
+                .sortedByDescending(ImportRecord::importedAt)
+                .distinctBy { it.source.videoId() ?: it.source.key },
         )
     }
 
     private fun LibrarySource.encode() = JSONObject().put("key", key).put("link", link).put("name", name)
-        .put("artist", artist).put("duration", durationMs)
+        .put("artist", artist).put("duration", durationMs).put("sourceId", sourceId)
 
     companion object {
         private var instance: AudioLibrary? = null

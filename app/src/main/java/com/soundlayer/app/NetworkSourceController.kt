@@ -3,9 +3,13 @@ package com.soundlayer.app
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.StringRes
+import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.StreamKey
 import androidx.media3.datasource.DefaultHttpDataSource
+import com.soundlayer.resolver.NormalizedSource
+import com.soundlayer.resolver.ShortLinkResolver
+import com.soundlayer.resolver.UrlNormalizer
 import com.soundlayer.resolver.MediaSourceResolution
 import com.soundlayer.resolver.MediaSourceResolution.Reason
 import com.soundlayer.resolver.MediaSourceResolver
@@ -18,7 +22,10 @@ import com.soundlayer.resolver.publicPlaybackHeaders
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.Collections
 
@@ -39,6 +46,7 @@ internal data class NetworkStream(
     val localFile: Boolean = false,
     val adaptiveFile: java.io.File? = null,
     val streamKeys: List<StreamKey> = emptyList(),
+    val link: NormalizedSource? = null,
 ) {
     val canRefresh: Boolean
         get() = !localFile && (cachedOnly || VideoPlatform.fromHost(original.normalizedHost()) != null ||
@@ -55,49 +63,165 @@ internal fun NetworkStream.httpFactory(): DefaultHttpDataSource.Factory = Defaul
 internal class NetworkSourceController(
     context: Context,
     private val resolvers: List<MediaSourceResolver>,
+    private val shortLinks: ShortLinkResolver = ShortLinkResolver(),
+    private val cache: AudioCacheManager = AudioCacheManager.get(context),
+    private val library: AudioLibrary = AudioLibrary.get(context),
 ) {
-    private val cache = AudioCacheManager.get(context)
-    private val library = AudioLibrary.get(context)
+    private val links = SourceLinkIndex(context)
+    private val resolutionLocks = Array(32) { Mutex() }
+    private val shortLinkLocks = Array(16) { Mutex() }
     private val resolvedInProcess = Collections.synchronizedMap(object : LinkedHashMap<String, NetworkStream>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, NetworkStream>?) = size > 32
     })
 
-    suspend fun resolve(input: String, preferredKey: String? = null, forDownload: Boolean = false,
-        fresh: Boolean = false): SourceResolution {
-        val original = parseHttpsUri(input) ?: return SourceResolution(error = R.string.network_invalid_link)
-        val platformLink = VideoPlatform.fromHost(original.normalizedHost())?.let { PlatformLink(original, it) }
+    fun knownLink(input: String): NormalizedSource? = UrlNormalizer.parse(input)?.let { source ->
+        if (source.shortLink) links.shortTarget(source, allowExpired = !cache.hasNetwork) ?: source
+        else links.canonical(source)
+    }
+
+    suspend fun resolve(
+        input: String,
+        preferredKey: String? = null,
+        forDownload: Boolean = false,
+        fresh: Boolean = false,
+        reuse: NetworkStream? = null,
+    ): SourceResolution {
+        val parsed = UrlNormalizer.parse(input) ?: return SourceResolution(error = R.string.network_invalid_link)
+        val original = parsed.inputUrl.toUri()
+        val fallback = parsed.platform?.let { PlatformLink(parsed.normalizedUrl.toUri(), it) }
         val offline = !cache.hasNetwork
-        val alias = originalAudioLink(input) ?: input
-        val earlyCache = if (fresh) null else withContext(Dispatchers.IO) {
-            val key = preferredKey ?: cache.keyFor(original)
-            val downloaded = if (forDownload) null else library.downloaded(original, key)
-            downloaded ?: cache.cachedProvider(original, allowPartial = offline, preferredKey = key)
-                ?: resolvedInProcess[alias]?.takeIf { !offline && (key == null || it.cacheKey == key) }
+        val normalized = if (parsed.shortLink) {
+            if (!fresh && links.shortTarget(parsed, allowExpired = offline) == null) {
+                val legacy = withContext(Dispatchers.IO) {
+                    // The previous version indexed exact short URLs without storing their redirect target.
+                    val key = preferredKey ?: cache.keyFor(original)
+                    localStream(original, key, forDownload, allowPartial = offline)
+                }
+                if (legacy != null && (offline || preferredKey != null)) {
+                    return SourceResolution(stream = legacy.copy(link = parsed))
+                }
+            }
+            try {
+                shortLinkLocks[(parsed.sourceId.hashCode() and Int.MAX_VALUE) % shortLinkLocks.size].withLock {
+                    links.shortTarget(parsed, allowExpired = offline) ?: shortLinks.resolve(parsed)?.also {
+                        links.rememberShort(parsed, it)
+                    }
+                } ?: return SourceResolution(fallback = fallback, error = Reason.Unavailable.message)
+            } catch (_: SocketTimeoutException) {
+                return SourceResolution(fallback = fallback, error = Reason.Timeout.message)
+            } catch (_: IOException) {
+                return SourceResolution(fallback = fallback, error = Reason.Connection.message)
+            }
+        } else parsed
+        return resolutionLocks[(normalized.sourceId.hashCode() and Int.MAX_VALUE) % resolutionLocks.size].withLock {
+            resolveNormalized(links.canonical(normalized), original, preferredKey, forDownload, fresh, reuse)
         }
-        val result = if (earlyCache == null) resolveOriginal(original) else null
+    }
+
+    private suspend fun resolveNormalized(
+        link: NormalizedSource,
+        original: Uri,
+        preferredKey: String?,
+        forDownload: Boolean,
+        fresh: Boolean,
+        reuse: NetworkStream?,
+    ): SourceResolution {
+        val uri = parseHttpsUri(link.normalizedUrl) ?: return SourceResolution(error = R.string.network_invalid_link)
+        val offline = !cache.hasNetwork
+        val earlyCache = if (fresh) null else withContext(Dispatchers.IO) {
+            val knownKeys = if (link.platform == null) emptySet() else cache.sourceKeys(link.sourceId)
+            val key = preferredKey ?: cache.keyFor(original)?.takeIf {
+                UrlNormalizer.parse(link.originalUrl)?.shortLink != true || it in knownKeys
+            }
+            val current = resolvedInProcess[link.sourceId]?.takeIf { !offline && (key == null || it.cacheKey == key) }
+            val preferred = key ?: current?.cacheKey
+            reuse?.takeIf { old ->
+                val previous = old.link?.let {
+                    if (it.shortLink) knownLink(it.originalUrl) else links.canonical(it)
+                }
+                previous?.sourceId == link.sourceId
+            }
+                ?: localStream(original, preferred, forDownload, allowPartial = offline)
+                ?: if (preferred == null) {
+                    (if (forDownload) null else library.downloaded(original, link, knownKeys))
+                        ?: knownKeys.mapNotNull {
+                            cache.cachedProvider(original, allowPartial = offline, preferredKey = it)
+                        }.singleOrNull()
+                        ?: current
+                } else current
+        }
+        val result = if (earlyCache == null) resolveOriginal(uri) else null
+        val confirmed = links.confirmed(link, (result as? MediaSourceResolution.Ready)?.source?.videoAliases)
         val stream = earlyCache ?: when (result) {
-            is MediaSourceResolution.Ready -> NetworkStream(original, result.source)
+            is MediaSourceResolution.Ready -> withContext(Dispatchers.IO) {
+                val source = result.source
+                val key = representationKey(source, confirmed, preferredKey)
+                (if (forDownload) null else library.downloaded(original, key)) ?: NetworkStream(original, source, key)
+            }
             else -> if (fresh) null else withContext(Dispatchers.IO) {
-                cache.cachedProvider(original, offline, preferredKey)
+                val key = preferredKey ?: cache.keyFor(original)?.takeIf {
+                    UrlNormalizer.parse(link.originalUrl)?.shortLink != true || it in cache.sourceKeys(link.sourceId)
+                }
+                if (key != null) cache.cachedProvider(original, offline, key) else null
             }
         }
         if (stream != null) {
-            if (!stream.cachedOnly && !stream.localFile) {
-                cache.remember(original, stream.source)
-                if (stream.canRefresh) resolvedInProcess[alias] = stream
+            val selected = stream.copy(original = original, link = confirmed)
+            withContext(Dispatchers.IO) {
+                if (result is MediaSourceResolution.Ready) {
+                    cache.remember(uri, result.source, confirmed.sourceId, selected.cacheKey)
+                }
+                cache.rememberLink(original, selected.cacheKey)
+                cache.rememberSourceKey(confirmed.sourceId, selected.cacheKey)
             }
-            return SourceResolution(stream = stream)
+            if (!selected.cachedOnly && !selected.localFile && selected.canRefresh) {
+                resolvedInProcess[confirmed.sourceId] = selected
+                if (confirmed.sourceId != link.sourceId) resolvedInProcess[link.sourceId] = selected
+            }
+            return SourceResolution(stream = selected)
         }
         val error = (result as? MediaSourceResolution.Unavailable)?.reason?.message ?: R.string.network_invalid_link
-        return SourceResolution(fallback = platformLink, error = error)
+        return SourceResolution(fallback = link.platform?.let { PlatformLink(uri, it) }, error = error)
+    }
+
+    private fun localStream(original: Uri, key: String?, forDownload: Boolean, allowPartial: Boolean): NetworkStream? {
+        val downloaded = if (forDownload) null else library.downloaded(original, key)
+        return downloaded ?: key?.let { cache.cachedProvider(original, allowPartial, it) }
+    }
+
+    private suspend fun representationKey(source: ResolvedMediaSource, link: NormalizedSource, preferred: String?): String {
+        val key = audioCacheKey(source)
+        val aliases = source.videoAliases ?: return key
+        val identity = source.cacheIdentity ?: return key
+        if (identity.provider != VideoPlatform.Bilibili.name || aliases.page != 1) return key
+        val alternateId = when (identity.components.firstOrNull()) {
+            aliases.bv -> aliases.bv + "_p1"
+            aliases.bv + "_p1" -> aliases.bv
+            else -> return key
+        }
+        // The old extractor's p=1 spelling can differ while every byte-level identity field matches.
+        val alternate = audioCacheKey(source.copy(cacheIdentity =
+            identity.copy(components = listOf(alternateId) + identity.components.drop(1))))
+        if (preferred != null) return if (preferred == alternate) alternate else key
+        val state = library.state.value
+        if (state.tasks.any { it.source.key == key } || state.downloads.any { it.source.key == key }) return key
+        return if (state.tasks.any { it.source.key == alternate } ||
+            state.downloads.any { it.source.key == alternate } ||
+            alternate in cache.sourceKeys(link.sourceId) && cache.hasBytes(alternate)
+        ) alternate else key
     }
 
     suspend fun refresh(stream: NetworkStream): NetworkStream? {
         if (!stream.canRefresh) return null
-        val result = resolveOriginal(stream.original) as? MediaSourceResolution.Ready ?: return null
-        cache.remember(stream.original, result.source)
-        return NetworkStream(stream.original, result.source).also {
-            originalAudioLink(stream.original.toString())?.let { alias -> resolvedInProcess[alias] = it }
+        return resolve(stream.link?.originalUrl ?: stream.original.toString(), stream.cacheKey,
+            fresh = true, forDownload = true).stream
+    }
+
+    fun discardFailedStream(stream: NetworkStream) {
+        synchronized(resolvedInProcess) {
+            resolvedInProcess.entries.removeAll {
+                it.value.cacheKey == stream.cacheKey && it.value.source.uri == stream.source.uri
+            }
         }
     }
 

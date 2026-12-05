@@ -16,7 +16,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import com.soundlayer.resolver.parseHttpsUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -81,10 +80,12 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
     fun downloadSource(track: TrackState): LibrarySource? {
         val source = track.config.source as? TrackSource.Network ?: return null
         val stream = networkPlayers[track.id]?.stream
-        val original = parseHttpsUri(source.link) ?: return null
-        val key = stream?.cacheKey ?: source.preferredKey ?: cache.keyFor(original) ?: return null
+        val link = stream?.link?.takeUnless { it.shortLink } ?: sources.knownLink(source.link)
+        val key = stream?.cacheKey ?: source.preferredKey
+            ?: link?.inputUrl?.let { cache.keyFor(it.toUri()) } ?: return null
         return LibrarySource(key, source.link, track.config.defaultName,
-            track.network?.metadata?.artist?.toString() ?: stream?.source?.artist, track.network?.durationMs ?: 0)
+            track.network?.metadata?.artist?.toString() ?: stream?.source?.artist, track.network?.durationMs ?: 0,
+            link?.takeIf { it.platform != null && !it.shortLink }?.sourceId)
     }
 
     fun downloadTrack(id: Long) {
@@ -100,7 +101,8 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
                 return@launch
             }
             downloads.enqueue(LibrarySource(stream.cacheKey, network.link,
-                stream.source.title ?: current.config.defaultName, stream.source.artist))
+                stream.source.title ?: current.config.defaultName, stream.source.artist,
+                sourceId = stream.link?.takeIf { it.platform != null && !it.shortLink }?.sourceId))
         }
     }
 
@@ -111,7 +113,9 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
             val stream = networkPlayers[track.id]?.stream
             stream?.let { it.localFile && it.cacheKey == source.key } == true ||
                 channel.preferredKey == source.key ||
-                (track.resolving && originalAudioLink(channel.link) == originalAudioLink(source.link))
+                (track.resolving && sources.knownLink(channel.link)?.sourceId?.let { id ->
+                    id == source.sourceId || id == sources.knownLink(source.link)?.sourceId
+                } == true)
         }
         return when {
             inUse -> R.string.download_in_use
@@ -188,13 +192,25 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
         val trimmedName = name.trim()
         if (trimmedName.isEmpty()) return R.string.source_name_required
         val previousLink = (config.source as? TrackSource.Network)?.link
-        if (previousLink == null || previousLink == link?.trim()) {
+        if (previousLink == null || previousLink == link) {
             if (trimmedName != config.name) changeConfig(id) { it.copy(customName = trimmedName) }
             return null
         }
-        val editedLink = link?.trim().orEmpty()
-        val result = sources.resolve(editedLink)
+        val editedLink = link.orEmpty()
+        val currentPlayer = networkPlayers[id]
+        val currentStream = currentPlayer?.stream?.takeIf { currentPlayer.state.value.error == null }
+        val result = sources.resolve(editedLink, reuse = currentStream)
         val stream = result.stream ?: return result.error ?: R.string.network_invalid_link
+        if (currentPlayer != null && currentStream != null && networkPlayers[id] === currentPlayer &&
+            stream.cacheKey == currentStream.cacheKey
+        ) {
+            currentPlayer.updateLink(stream)
+            changeConfig(id) { it.copy(source = TrackSource.Network(editedLink, stream.cacheKey), customName = trimmedName) }
+            if (!currentPlayer.state.value.preparing && !currentPlayer.state.value.buffering) {
+                track(id)?.let(::downloadSource)?.let(library::recordImport)
+            } else pendingImports.add(id)
+            return null
+        }
 
         // Keep the current channel live until the replacement has decoded an audio track.
         val candidate = newNetworkPlayer()
@@ -204,10 +220,13 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
             val ready = withTimeoutOrNull(30_000) {
                 candidate.state.first { it.error != null || (it.hasStream && !it.preparing && !it.buffering) }
             } ?: return R.string.network_timeout
-            ready.error?.let { return it }
+            ready.error?.let {
+                sources.discardFailedStream(stream)
+                return it
+            }
             val latest = track(id) ?: return null
             val updated = latest.config.copy(
-                source = TrackSource.Network(editedLink), customName = trimmedName,
+                source = TrackSource.Network(editedLink, stream.cacheKey), customName = trimmedName,
                 defaultName = stream.source.title?.takeIf { it.isNotBlank() } ?: latest.config.defaultName,
             )
             resolutions.remove(id)?.cancel()
@@ -331,6 +350,7 @@ internal class MixerEngine(private val context: Context, private val sources: Ne
         if (audio.error != null && announceImports.remove(id)) {
             AudioDownloadManager.get(context).feedback(audio.error)
         }
+        if (audio.error != null) networkPlayers[id]?.stream?.let(sources::discardFailedStream)
         abandonFocusIfIdle()
     }
 

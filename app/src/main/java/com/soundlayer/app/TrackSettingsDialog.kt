@@ -35,7 +35,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.soundlayer.resolver.parseHttpsUri
+import com.soundlayer.resolver.UrlNormalizer
 import kotlinx.coroutines.launch
 
 @Composable
@@ -61,7 +61,7 @@ internal fun TrackSettingsDialog(
         onConfirm = {
             when {
                 name.isBlank() -> error = R.string.source_name_required
-                source is TrackSource.Network && link.trim() != source.link && parseHttpsUri(link) == null ->
+                source is TrackSource.Network && link != source.link && UrlNormalizer.parse(link) == null ->
                     error = R.string.network_invalid_link
                 else -> {
                     saving = true
@@ -97,7 +97,7 @@ internal fun AddNetworkDialog(onDismiss: () -> Unit, onAdd: (String) -> Unit) {
         icon = R.drawable.ic_link,
         confirm = R.string.network_resolve,
         onDismiss = onDismiss,
-        onConfirm = { if (parseHttpsUri(link) == null) error = R.string.network_invalid_link else onAdd(link.trim()) },
+        onConfirm = { if (UrlNormalizer.parse(link) == null) error = R.string.network_invalid_link else onAdd(link) },
     ) {
         UrlField(link, { link = it; error = null }, error = error)
     }

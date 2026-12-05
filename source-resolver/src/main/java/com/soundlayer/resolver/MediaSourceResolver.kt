@@ -25,7 +25,10 @@ data class ResolvedMediaSource(
     val requestHeaders: Map<String, String> = emptyMap(),
     val attribution: MediaAttribution? = null,
     val cacheIdentity: MediaCacheIdentity? = null,
+    val videoAliases: BilibiliVideoAliases? = null,
 )
+
+data class BilibiliVideoAliases(val bv: String, val av: Long?, val page: Int)
 
 /** Stable components of the selected byte representation, in provider-defined order. */
 data class MediaCacheIdentity(val provider: String, val components: List<String>)
@@ -50,7 +53,7 @@ enum class VideoPlatform(val label: String) {
     companion object {
         fun fromHost(host: String): VideoPlatform? = when {
             host == "youtu.be" || host.isDomain("youtube.com") -> YouTube
-            host == "b23.tv" || host.isDomain("bilibili.com") -> Bilibili
+            host in UrlNormalizer.biliShortHosts || host.isDomain("bilibili.com") -> Bilibili
             else -> null
         }
     }

@@ -20,7 +20,8 @@ class YtDlpResolver(context: Context) : MediaSourceResolver {
 
     override suspend fun resolve(original: Uri): MediaSourceResolution {
         val platform = VideoPlatform.fromHost(original.normalizedHost()) ?: return MediaSourceResolution.Unhandled
-        if (!isVideoPage(original, platform)) return MediaSourceResolution.Unavailable(Reason.Unavailable)
+        val link = UrlNormalizer.parse(original.toString())
+        if (link?.platform != platform || link.shortLink) return MediaSourceResolution.Unavailable(Reason.Unavailable)
 
         return runInterruptible {
             try {
@@ -61,27 +62,12 @@ class YtDlpResolver(context: Context) : MediaSourceResolver {
         }
     }
 
-    private fun isVideoPage(uri: Uri, platform: VideoPlatform): Boolean {
-        val segments = uri.pathSegments
-        val section = segments.firstOrNull()
-        return when (platform) {
-            VideoPlatform.YouTube -> when {
-                uri.normalizedHost() == "youtu.be" -> segments.size == 1
-                section == "watch" -> !uri.getQueryParameter("v").isNullOrEmpty()
-                else -> section in setOf("shorts", "live", "embed") && segments.size == 2
-            }
-            VideoPlatform.Bilibili -> when {
-                uri.normalizedHost() == "b23.tv" -> segments.size == 1
-                else -> section == "video" && segments.size == 2
-            }
-        }
-    }
-
     private fun readSource(info: JSONObject, platform: VideoPlatform): MediaSourceResolution {
         val uri = parseHttpsUri(info.text("url").orEmpty())
         if (uri == null || info.optString("protocol") != "https" || info.optString("vcodec") != "none" ||
             info.text("acodec") in setOf(null, "none") || info.optBoolean("has_drm") ||
-            info.optBoolean("is_live") || info.has("entries")
+            info.optBoolean("is_live") || info.optString("live_status") in setOf("is_live", "is_upcoming", "post_live") ||
+            info.has("entries")
         ) return MediaSourceResolution.Unavailable(Reason.NoAudio)
 
         val headers = info.optJSONObject("http_headers")
@@ -100,7 +86,22 @@ class YtDlpResolver(context: Context) : MediaSourceResolver {
             artist = info.text("artist") ?: info.text("uploader") ?: info.text("channel"),
             requestHeaders = requestHeaders,
             cacheIdentity = cacheIdentity(info, uri, platform),
+            videoAliases = if (platform == VideoPlatform.Bilibili) bilibiliAliases(info) else null,
         ))
+    }
+
+    private fun bilibiliAliases(info: JSONObject): BilibiliVideoAliases? {
+        val id = info.text("id") ?: return null
+        val bv = id.substringBefore('_').takeIf(UrlNormalizer.bvId::matches) ?: return null
+        val page = if (id == bv) 1 else id.removePrefix(bv + "_p").toIntOrNull() ?: return null
+        val archive = info.optJSONArray("_old_archive_ids")
+        val av = (0 until (archive?.length() ?: 0)).firstNotNullOfOrNull { index ->
+            val value = archive?.optString(index)?.takeIf {
+                it.startsWith("bilibili ") && it.endsWith("_part" + page)
+            } ?: return@firstNotNullOfOrNull null
+            value.removePrefix("bilibili ").substringBefore('_').toLongOrNull()?.takeIf { it > 0 }
+        }
+        return BilibiliVideoAliases(bv, av, page)
     }
 
     private fun cacheIdentity(info: JSONObject, uri: Uri, platform: VideoPlatform): MediaCacheIdentity? {

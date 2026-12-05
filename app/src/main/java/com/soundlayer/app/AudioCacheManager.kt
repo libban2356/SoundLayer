@@ -33,6 +33,7 @@ import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.SimpleCache
 import com.soundlayer.resolver.MediaAttribution
 import com.soundlayer.resolver.ResolvedMediaSource
+import com.soundlayer.resolver.UrlNormalizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -224,8 +225,13 @@ internal class AudioCacheManager(
         disk.keys.any { it.substringBefore('/') == key && disk.getCachedSpans(it).isNotEmpty() }
     }
 
-    fun remember(original: Uri, source: ResolvedMediaSource) {
-        val key = audioCacheKey(source)
+    @Synchronized
+    fun remember(
+        original: Uri,
+        source: ResolvedMediaSource,
+        sourceId: String? = null,
+        key: String = audioCacheKey(source),
+    ) {
         val title = source.title ?: source.uri.lastPathSegment?.takeIf {
             source.uri.encodedQuery == null && it.substringAfterLast('.', "").lowercase() in
                 setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "webm", "m3u8", "mpd")
@@ -238,11 +244,46 @@ internal class AudioCacheManager(
             putString("entry/$key", record.toString())
             putString(alias(original), key)
         }
+        rememberSourceKey(sourceId, key)
     }
+
+    @Synchronized
+    fun rememberSourceKey(sourceId: String?, key: String) {
+        if (sourceId == null || sourceId.startsWith("direct:") || sourceId.startsWith("short:")) return
+        val index = sourceAlias(sourceId)
+        val keys = catalog.getStringSet(index, emptySet()).orEmpty()
+        if (key !in keys) catalog.edit { putStringSet(index, keys + key) }
+    }
+
+    @Synchronized
+    fun sourceKeys(sourceId: String): Set<String> {
+        if (!catalog.getBoolean("source-index-v1", false)) {
+            val aliases = catalog.all.asSequence().mapNotNull { (entry, raw) ->
+                if (!entry.startsWith("entry/") || raw !is String) return@mapNotNull null
+                val url = runCatching { JSONObject(raw).optString("original") }.getOrNull() ?: return@mapNotNull null
+                val link = UrlNormalizer.parse(url) ?: return@mapNotNull null
+                if (link.platform == null || link.shortLink) return@mapNotNull null
+                sourceAlias(link.sourceId) to entry.removePrefix("entry/")
+            }.groupBy({ it.first }, { it.second })
+            catalog.edit {
+                aliases.forEach { (alias, keys) ->
+                    putStringSet(alias, catalog.getStringSet(alias, emptySet()).orEmpty() + keys)
+                }
+                putBoolean("source-index-v1", true)
+            }
+        }
+        return catalog.getStringSet(sourceAlias(sourceId), emptySet()).orEmpty().toSet()
+    }
+
+    private fun sourceAlias(sourceId: String) = "source/" + digest(listOf(sourceId))
 
     /** Reopen a provider asset by its original page, without persisting its temporary stream URL. */
     fun keyFor(original: Uri): String? = catalog.getString(alias(original), null)
         ?: audioCacheKey(ResolvedMediaSource(original)).takeIf { descriptor(it) != null }
+
+    fun rememberLink(original: Uri, key: String) {
+        if (catalog.getString(alias(original), null) != key) catalog.edit { putString(alias(original), key) }
+    }
 
     fun titleFor(key: String): String? = descriptor(key)?.optString("title")?.ifBlank { null }
 

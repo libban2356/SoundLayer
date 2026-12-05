@@ -16,6 +16,7 @@ import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
 import com.soundlayer.resolver.MediaCacheIdentity
 import com.soundlayer.resolver.ResolvedMediaSource
+import com.soundlayer.resolver.MediaSourceResolver
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.async
 import org.junit.After
@@ -124,6 +125,30 @@ class AudioCacheTest {
         assertArrayEquals(bytes, read({ cache.downloadSource(directKey, null) }, direct, 0))
         cache.remove(directKey)
         assertNull(cache.cachedProvider(direct, false))
+    }
+
+    @Test
+    fun legacyCatalogMakesEquivalentYouTubeLinksReadTheSameBytesAfterRestart() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val legacy = Uri.parse("https://youtu.be/Example_123?si=old")
+        val target = "https://music.youtube.com/watch?v=Example_123&t=12"
+        val bytes = ByteArray(180_000) { (it % 31).toByte() }
+        val upstream = RecordingUpstream(bytes)
+        cache.remember(legacy, original)
+        read(cache.factory(key, false, upstream), firstUrl, 0)
+        cache.close()
+        cache = newCache()
+        upstream.requests.clear()
+        val resolver = MediaSourceResolver { error("Complete cache should prevent provider resolution") }
+        repeat(2) {
+            val controller = NetworkSourceController(context, listOf(resolver), cache = cache, library = AudioLibrary(context))
+            val stream = requireNotNull(controller.resolve(target).stream)
+            assertEquals(key, stream.cacheKey)
+            assertEquals(12_000L, stream.link?.startMs)
+            assertTrue(stream.cachedOnly)
+            assertArrayEquals(bytes, read({ cache.downloadSource(stream.cacheKey, null) }, stream.original, 0))
+        }
+        assertTrue(upstream.requests.isEmpty())
     }
 
     @Before
