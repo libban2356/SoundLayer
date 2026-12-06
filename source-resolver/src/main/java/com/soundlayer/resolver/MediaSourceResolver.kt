@@ -26,6 +26,8 @@ data class ResolvedMediaSource(
     val attribution: MediaAttribution? = null,
     val cacheIdentity: MediaCacheIdentity? = null,
     val videoAliases: BilibiliVideoAliases? = null,
+    val downloadChunkBytes: Long? = null,
+    val downloadContentLength: Long? = null,
 )
 
 data class BilibiliVideoAliases(val bv: String, val av: Long?, val page: Int)

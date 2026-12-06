@@ -322,6 +322,8 @@ internal class AudioCacheManager(
 
     fun etagFor(key: String): String? = storage?.disk?.getContentMetadata(key)?.get(CONTENT_ETAG, null as String?)
 
+    fun hasCompleteAudio(key: String): Boolean = storage?.disk?.let { complete(it, key) } == true
+
     fun downloadSource(key: String, upstream: DataSource.Factory?, segmented: Boolean = false): DataSource {
         val current = storage
         if (current == null && upstream != null) return upstream.createDataSource()

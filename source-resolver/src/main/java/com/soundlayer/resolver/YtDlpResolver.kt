@@ -87,6 +87,10 @@ class YtDlpResolver(context: Context) : MediaSourceResolver {
             requestHeaders = requestHeaders,
             cacheIdentity = cacheIdentity(info, uri, platform),
             videoAliases = if (platform == VideoPlatform.Bilibili) bilibiliAliases(info) else null,
+            downloadChunkBytes = info.optJSONObject("downloader_options")?.optLong("http_chunk_size")
+                ?.takeIf { platform == VideoPlatform.YouTube && it in 1L..(10L shl 20) },
+            downloadContentLength = (uri.getQueryParameter("clen")?.toLongOrNull() ?: info.optLong("filesize"))
+                .takeIf { it > 0 },
         ))
     }
 

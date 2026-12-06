@@ -3,6 +3,8 @@ package com.soundlayer.app
 import android.content.Context
 import android.content.Intent
 import android.app.Application
+import android.os.SystemClock
+import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
@@ -101,8 +103,13 @@ internal class AudioDownloadManager private constructor(private val context: App
         }
     }
 
-    suspend fun resolveDownload(input: String): SourceResolution =
-        NetworkSourceController.create(context).resolve(input)
+    suspend fun resolveDownload(input: String): SourceResolution {
+        val start = SystemClock.elapsedRealtime()
+        val result = NetworkSourceController.create(context).resolve(input)
+        if (BuildConfig.DEBUG) Log.d("SoundLayerDownload", "${result.stream?.cacheKey?.take(12)} " +
+            "inputResolveMs=${SystemClock.elapsedRealtime() - start} error=${result.error}")
+        return result
+    }
 
     fun pause(key: String) {
         library.updateTask(key) { task ->
@@ -195,14 +202,16 @@ internal class AudioDownloadManager private constructor(private val context: App
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
+                        val (problem, bytes) = withContext(Dispatchers.IO) {
+                            transfer.problem(error) to storedBytes(library.partial(key))
+                        }
                         library.updateTask(key) {
                             if (it?.phase != DownloadPhase.Running) it else it.copy(
-                                phase = DownloadPhase.Failed, speed = 0, problem = transfer.problem(error),
-                                bytes = storedBytes(library.partial(key)),
+                                phase = DownloadPhase.Failed, speed = 0, problem = problem, bytes = bytes,
                             )
                         }
                         if (state.value.task(task.source)?.phase == DownloadPhase.Failed) {
-                            feedback(transfer.problem(error).label)
+                            feedback(problem.label)
                         }
                     } finally {
                         withContext(NonCancellable) {

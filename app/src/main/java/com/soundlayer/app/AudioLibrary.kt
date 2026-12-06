@@ -56,6 +56,11 @@ internal enum class DownloadPhase(@StringRes val label: Int) {
 
 internal enum class DownloadProblem(@StringRes val label: Int) {
     Connection(R.string.download_connection),
+    Timeout(R.string.download_timeout),
+    RateLimited(R.string.network_rate_limited),
+    Unavailable(R.string.network_source_unavailable),
+    Expired(R.string.network_link_expired),
+    Server(R.string.download_server),
     Storage(R.string.download_storage),
     Permission(R.string.download_permission),
     Space(R.string.download_space),

@@ -95,7 +95,7 @@ internal class NetworkSourceController(
                 val legacy = withContext(Dispatchers.IO) {
                     // The previous version indexed exact short URLs without storing their redirect target.
                     val key = preferredKey ?: cache.keyFor(original)
-                    localStream(original, key, forDownload, allowPartial = offline)
+                    localStream(original, key, forDownload, allowPartial = offline && !forDownload)
                 }
                 if (legacy != null && (offline || preferredKey != null)) {
                     return SourceResolution(stream = legacy.copy(link = parsed))
@@ -141,11 +141,11 @@ internal class NetworkSourceController(
                 }
                 previous?.sourceId == link.sourceId
             }
-                ?: localStream(original, preferred, forDownload, allowPartial = offline)
+                ?: localStream(original, preferred, forDownload, allowPartial = offline && !forDownload)
                 ?: if (preferred == null) {
                     (if (forDownload) null else library.downloaded(original, link, knownKeys))
                         ?: knownKeys.mapNotNull {
-                            cache.cachedProvider(original, allowPartial = offline, preferredKey = it)
+                            cache.cachedProvider(original, allowPartial = offline && !forDownload, preferredKey = it)
                         }.singleOrNull()
                         ?: current
                 } else current
@@ -162,7 +162,7 @@ internal class NetworkSourceController(
                 val key = preferredKey ?: cache.keyFor(original)?.takeIf {
                     UrlNormalizer.parse(link.originalUrl)?.shortLink != true || it in cache.sourceKeys(link.sourceId)
                 }
-                if (key != null) cache.cachedProvider(original, offline, key) else null
+                if (key != null) cache.cachedProvider(original, offline && !forDownload, key) else null
             }
         }
         if (stream != null) {
